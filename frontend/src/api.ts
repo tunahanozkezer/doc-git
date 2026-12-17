@@ -1,0 +1,200 @@
+import type {
+  CommitInfo,
+  DiffPayload,
+  DocumentGroup,
+  ProjectInfo,
+  RepoStatus,
+  RichHtmlDiffPayload,
+  VisualDiffPayload,
+} from './types'
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+    ...options,
+  })
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`
+    try {
+      const err = await res.json()
+      if (err?.detail) msg = String(err.detail)
+    } catch {
+      // ignore json parse errors
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  getRepo: () => request<RepoStatus>('/api/repo'),
+
+  openRepo: (path: string, initIfNeeded = false, name?: string) =>
+    request<RepoStatus>('/api/repo/open', {
+      method: 'POST',
+      body: JSON.stringify({ path, init_if_needed: initIfNeeded, name: name || null }),
+    }),
+
+  getProjects: () =>
+    request<{ active_path: string; projects: ProjectInfo[] }>('/api/projects'),
+
+  switchProject: (payload: { id?: string; path?: string }) =>
+    request<{ repo: RepoStatus; projects: ProjectInfo[] }>('/api/projects/switch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  removeProject: (projectId: string) =>
+    request<{ projects: ProjectInfo[] }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+    }),
+
+  initRepo: (path?: string) =>
+    request<RepoStatus>('/api/repo/init', {
+      method: 'POST',
+      body: JSON.stringify({ path: path || '' }),
+    }),
+
+  cloneRepo: (url: string, targetPath: string) =>
+    request<{ clone: { path: string; output: string }; repo: RepoStatus }>('/api/repo/clone', {
+      method: 'POST',
+      body: JSON.stringify({ url, target_path: targetPath }),
+    }),
+
+  setupDemo: (overwrite = false) =>
+    request<{ demo: { repo_path: string; remote_path: string }; repo: RepoStatus }>('/api/repo/demo', {
+      method: 'POST',
+      body: JSON.stringify({ overwrite }),
+    }),
+
+  getCommits: (file?: string, limit = 50) => {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (file) params.set('file', file)
+    return request<{ commits: CommitInfo[] }>(`/api/commits?${params.toString()}`)
+  },
+
+  getDiff: (path: string, base: string, compare: string) => {
+    const params = new URLSearchParams({ path, base, compare })
+    return request<DiffPayload>(`/api/diff?${params.toString()}`)
+  },
+
+  getVisualDiff: (path: string, base: string, compare: string, dpi = 140) => {
+    const params = new URLSearchParams({ path, base, compare, dpi: String(dpi) })
+    return request<VisualDiffPayload>(`/api/visual/diff?${params.toString()}`)
+  },
+
+  getRichHtmlDiff: (path: string, base: string, compare: string) => {
+    const params = new URLSearchParams({ path, base, compare })
+    return request<RichHtmlDiffPayload>(`/api/rich-diff?${params.toString()}`)
+  },
+
+  stage: (paths?: string[]) =>
+    request<RepoStatus>('/api/stage', {
+      method: 'POST',
+      body: JSON.stringify({ paths: paths ?? null }),
+    }),
+
+  unstage: (paths?: string[]) =>
+    request<RepoStatus>('/api/unstage', {
+      method: 'POST',
+      body: JSON.stringify({ paths: paths ?? null }),
+    }),
+
+  commit: (message: string, stageAll = false) =>
+    request<{ commit: { hash: string; short_hash: string; message: string }; repo: RepoStatus }>(
+      '/api/commit',
+      {
+        method: 'POST',
+        body: JSON.stringify({ message, stage_all: stageAll }),
+      }
+    ),
+
+  discard: (path: string) =>
+    request<RepoStatus>('/api/discard', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  restore: (path: string, ref: string) =>
+    request<{ restored: { path: string; restored_from: string }; repo: RepoStatus }>('/api/restore', {
+      method: 'POST',
+      body: JSON.stringify({ path, ref }),
+    }),
+
+  upload: (files: FileList | File[], subdir = '') => {
+    const fd = new FormData()
+    Array.from(files).forEach((f) => fd.append('files', f))
+    fd.append('subdir', subdir)
+    return request<{ uploaded: { path: string; size_bytes: number }[]; repo: RepoStatus }>('/api/upload', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  downloadUrl: (path: string, ref: string) => {
+    const params = new URLSearchParams({ path, ref })
+    return `/api/download?${params.toString()}`
+  },
+
+  createBranch: (name: string, checkout = true) =>
+    request<{ branch: { branch: string }; repo: RepoStatus }>('/api/branches', {
+      method: 'POST',
+      body: JSON.stringify({ name, checkout }),
+    }),
+
+  checkoutBranch: (name: string) =>
+    request<{ branch: { branch: string }; repo: RepoStatus }>('/api/branches/checkout', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  addRemote: (name: string, url: string) =>
+    request<{ repo: RepoStatus }>('/api/remotes', {
+      method: 'POST',
+      body: JSON.stringify({ name, url }),
+    }),
+
+  removeRemote: (name: string) =>
+    request<{ repo: RepoStatus }>(`/api/remotes/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
+  createLocalBareRemote: (name = 'origin', path?: string) =>
+    request<{ remote: { name: string; url: string }; repo: RepoStatus }>('/api/remotes/local-bare', {
+      method: 'POST',
+      body: JSON.stringify({ name, path: path || null }),
+    }),
+
+  fetchRemote: (remote = 'origin') =>
+    request<{
+      result: {
+        remote: string
+        output: string
+        incoming_commits: CommitInfo[]
+        incoming_files: { status: string; path: string; name: string; category: string }[]
+        remote_ref: string | null
+      }
+      repo: RepoStatus
+    }>('/api/fetch', {
+      method: 'POST',
+      body: JSON.stringify({ remote }),
+    }),
+
+  pullRemote: (remote = 'origin', branch?: string) =>
+    request<{ result: { remote: string; branch: string; output: string }; repo: RepoStatus }>('/api/pull', {
+      method: 'POST',
+      body: JSON.stringify({ remote, branch: branch || null }),
+    }),
+
+  pushRemote: (remote = 'origin', branch?: string) =>
+    request<{ result: { remote: string; branch: string; output: string }; repo: RepoStatus }>('/api/push', {
+      method: 'POST',
+      body: JSON.stringify({ remote, branch: branch || null }),
+    }),
+
+  saveGroups: (groups: DocumentGroup[]) =>
+    request<{ groups: DocumentGroup[]; repo: RepoStatus }>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ groups }),
+    }),
+}

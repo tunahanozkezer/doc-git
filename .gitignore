@@ -1,0 +1,38 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+docgit/static/
+
+# Demo / local test repos & logs
+demo-workspace/
+.docgit-test/
+*.log
+
+# Office temporary / lock files & OS metadata
+~$*
+**/~$*
+.~lock.*#
+**/.~lock.*#
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
