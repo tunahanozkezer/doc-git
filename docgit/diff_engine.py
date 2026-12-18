@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from docgit.extractors import ExtractedDocument, SheetData, _col_letter, extract_document
+from docgit.partial_revert import supports_partial_revert
 
 
 TOKEN_RE = re.compile(r"\w+|[^\w\s]+|\s+", re.UNICODE)
@@ -80,6 +81,114 @@ def _pair_replace_block(
     return pairs
 
 
+def _build_row_revert_target(
+    status: str,
+    o_idx: int | None,
+    n_idx: int | None,
+    insert_before_n_idx: int | None,
+    category: str,
+    extension: str,
+    base_doc: ExtractedDocument | None,
+    compare_doc: ExtractedDocument | None,
+) -> dict[str, Any] | None:
+    if status == "equal":
+        return None
+    if category == "text":
+        return {
+            "kind": "text_line",
+            "action": status,
+            "left_line": (o_idx + 1) if o_idx is not None else None,
+            "right_line": (n_idx + 1) if n_idx is not None else None,
+            "insert_before_right_line": (insert_before_n_idx + 1) if insert_before_n_idx is not None else None,
+        }
+
+    b_targets = base_doc.line_targets if base_doc else None
+    c_targets = compare_doc.line_targets if compare_doc else None
+    b_meta = b_targets[o_idx] if (b_targets and o_idx is not None and 0 <= o_idx < len(b_targets)) else None
+    c_meta = c_targets[n_idx] if (c_targets and n_idx is not None and 0 <= n_idx < len(c_targets)) else None
+
+    if extension == ".docx":
+        if status == "modified" and b_meta and c_meta:
+            if b_meta.get("kind") == "docx_table_row" and c_meta.get("kind") == "docx_table_row":
+                return {
+                    "kind": "docx_table_row",
+                    "base_body_index": b_meta["body_index"],
+                    "compare_body_index": c_meta["body_index"],
+                    "row_index": c_meta["row_index"],
+                }
+            if "body_index" in b_meta and "body_index" in c_meta:
+                return {
+                    "kind": "docx_block",
+                    "action": "modified",
+                    "base_body_index": b_meta["body_index"],
+                    "compare_body_index": c_meta["body_index"],
+                    "block_kind": c_meta.get("block_kind", "paragraph"),
+                }
+        elif status == "add" and c_meta:
+            if c_meta.get("kind") == "docx_block":
+                return {
+                    "kind": "docx_block",
+                    "action": "add",
+                    "compare_body_index": c_meta["body_index"],
+                    "block_kind": c_meta.get("block_kind", "paragraph"),
+                }
+        elif status == "del" and b_meta:
+            if b_meta.get("kind") == "docx_block":
+                insert_before_body_idx: int | None = None
+                if c_targets and insert_before_n_idx is not None:
+                    for k in range(insert_before_n_idx, len(c_targets)):
+                        if c_targets[k] and "body_index" in c_targets[k]:
+                            insert_before_body_idx = c_targets[k]["body_index"]
+                            break
+                return {
+                    "kind": "docx_block",
+                    "action": "del",
+                    "base_body_index": b_meta["body_index"],
+                    "insert_before_compare_body_index": insert_before_body_idx,
+                    "block_kind": b_meta.get("block_kind", "paragraph"),
+                }
+        return None
+
+    if extension == ".pptx":
+        if status == "modified" and b_meta and c_meta and b_meta.get("item_kind") == c_meta.get("item_kind"):
+            return {
+                "kind": "pptx_item",
+                "action": "modified",
+                "item_kind": c_meta["item_kind"],
+                "slide_index": c_meta.get("slide_index"),
+                "shape_index": c_meta.get("shape_index"),
+                "para_index": c_meta.get("para_index"),
+                "row_index": c_meta.get("row_index"),
+                "base_slide_index": b_meta.get("slide_index"),
+                "base_shape_index": b_meta.get("shape_index"),
+                "base_para_index": b_meta.get("para_index"),
+                "base_row_index": b_meta.get("row_index"),
+            }
+        if status == "add" and c_meta and c_meta.get("item_kind") == "shape_para":
+            return {
+                "kind": "pptx_item",
+                "action": "add",
+                "item_kind": "shape_para",
+                "slide_index": c_meta.get("slide_index"),
+                "shape_index": c_meta.get("shape_index"),
+                "para_index": c_meta.get("para_index"),
+            }
+        if status == "del" and b_meta and b_meta.get("item_kind") == "shape_para":
+            return {
+                "kind": "pptx_item",
+                "action": "del",
+                "item_kind": "shape_para",
+                "slide_index": b_meta.get("slide_index"),
+                "shape_index": b_meta.get("shape_index"),
+                "base_slide_index": b_meta.get("slide_index"),
+                "base_shape_index": b_meta.get("shape_index"),
+                "base_para_index": b_meta.get("para_index"),
+            }
+        return None
+
+    return None
+
+
 def diff_extracted_documents(
     base_doc: ExtractedDocument | None,
     compare_doc: ExtractedDocument | None,
@@ -135,8 +244,21 @@ def diff_extracted_documents(
                 )
                 unchanged += 1
         elif tag == "delete":
-            for o_idx in range(i1, i2):
+            hunk_target = (
+                {
+                    "kind": "text_hunk",
+                    "base_start": i1,
+                    "base_end": i2,
+                    "compare_start": j1,
+                    "compare_end": j2,
+                }
+                if (category == "text" and (i2 - i1) > 1)
+                else None
+            )
+            for pos, o_idx in enumerate(range(i1, i2)):
                 text = old_lines[o_idx]
+                rev = _build_row_revert_target("del", o_idx, None, j1, category, extension, base_doc, compare_doc)
+                hunk = hunk_target if pos == 0 else None
                 side_by_side.append(
                     {
                         "index": len(side_by_side),
@@ -147,6 +269,8 @@ def diff_extracted_documents(
                         "right_text": "",
                         "left_spans": [{"kind": "del", "text": text}],
                         "right_spans": [],
+                        "revert_target": rev,
+                        "hunk_revert_target": hunk,
                     }
                 )
                 inline_rows.append(
@@ -157,12 +281,27 @@ def diff_extracted_documents(
                         "right_line": None,
                         "text": text,
                         "spans": [{"kind": "del", "text": text}],
+                        "revert_target": rev,
+                        "hunk_revert_target": hunk,
                     }
                 )
                 deletions += 1
         elif tag == "insert":
-            for n_idx in range(j1, j2):
+            hunk_target = (
+                {
+                    "kind": "text_hunk",
+                    "base_start": i1,
+                    "base_end": i2,
+                    "compare_start": j1,
+                    "compare_end": j2,
+                }
+                if (category == "text" and (j2 - j1) > 1)
+                else None
+            )
+            for pos, n_idx in enumerate(range(j1, j2)):
                 text = new_lines[n_idx]
+                rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc)
+                hunk = hunk_target if pos == 0 else None
                 side_by_side.append(
                     {
                         "index": len(side_by_side),
@@ -173,6 +312,8 @@ def diff_extracted_documents(
                         "right_text": text,
                         "left_spans": [],
                         "right_spans": [{"kind": "add", "text": text}],
+                        "revert_target": rev,
+                        "hunk_revert_target": hunk,
                     }
                 )
                 inline_rows.append(
@@ -183,15 +324,31 @@ def diff_extracted_documents(
                         "right_line": n_idx + 1,
                         "text": text,
                         "spans": [{"kind": "add", "text": text}],
+                        "revert_target": rev,
+                        "hunk_revert_target": hunk,
                     }
                 )
                 additions += 1
         elif tag == "replace":
-            for o_idx, n_idx in _pair_replace_block(old_lines, new_lines, i1, i2, j1, j2):
+            pairs = _pair_replace_block(old_lines, new_lines, i1, i2, j1, j2)
+            hunk_target = (
+                {
+                    "kind": "text_hunk",
+                    "base_start": i1,
+                    "base_end": i2,
+                    "compare_start": j1,
+                    "compare_end": j2,
+                }
+                if (category == "text" and len(pairs) > 1)
+                else None
+            )
+            for pos, (o_idx, n_idx) in enumerate(pairs):
+                hunk = hunk_target if pos == 0 else None
                 if o_idx is not None and n_idx is not None:
                     o_text = old_lines[o_idx]
                     n_text = new_lines[n_idx]
                     left_spans, right_spans, merged_spans = compute_word_spans(o_text, n_text)
+                    rev = _build_row_revert_target("modified", o_idx, n_idx, n_idx, category, extension, base_doc, compare_doc)
                     side_by_side.append(
                         {
                             "index": len(side_by_side),
@@ -202,6 +359,8 @@ def diff_extracted_documents(
                             "right_text": n_text,
                             "left_spans": left_spans,
                             "right_spans": right_spans,
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     inline_rows.append(
@@ -213,11 +372,14 @@ def diff_extracted_documents(
                             "text": n_text,
                             "old_text": o_text,
                             "spans": merged_spans,
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     modifications += 1
                 elif o_idx is not None:
                     o_text = old_lines[o_idx]
+                    rev = _build_row_revert_target("del", o_idx, None, j2, category, extension, base_doc, compare_doc)
                     side_by_side.append(
                         {
                             "index": len(side_by_side),
@@ -228,6 +390,8 @@ def diff_extracted_documents(
                             "right_text": "",
                             "left_spans": [{"kind": "del", "text": o_text}],
                             "right_spans": [],
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     inline_rows.append(
@@ -238,11 +402,14 @@ def diff_extracted_documents(
                             "right_line": None,
                             "text": o_text,
                             "spans": [{"kind": "del", "text": o_text}],
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     deletions += 1
                 elif n_idx is not None:
                     n_text = new_lines[n_idx]
+                    rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc)
                     side_by_side.append(
                         {
                             "index": len(side_by_side),
@@ -253,6 +420,8 @@ def diff_extracted_documents(
                             "right_text": n_text,
                             "left_spans": [],
                             "right_spans": [{"kind": "add", "text": n_text}],
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     inline_rows.append(
@@ -263,6 +432,8 @@ def diff_extracted_documents(
                             "right_line": n_idx + 1,
                             "text": n_text,
                             "spans": [{"kind": "add", "text": n_text}],
+                            "revert_target": rev,
+                            "hunk_revert_target": hunk,
                         }
                     )
                     additions += 1
@@ -321,6 +492,7 @@ def diff_extracted_documents(
             (base_doc and base_doc.is_binary_only) or (compare_doc and compare_doc.is_binary_only)
         ),
         "is_identical": is_identical,
+        "can_partial_revert": supports_partial_revert(filename),
         "stats": {
             "additions": additions,
             "deletions": deletions,

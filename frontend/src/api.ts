@@ -4,6 +4,7 @@ import type {
   DocumentGroup,
   ProjectInfo,
   RepoStatus,
+  RevertTarget,
   RichHtmlDiffPayload,
   VisualDiffPayload,
 } from './types'
@@ -100,14 +101,14 @@ export const api = {
       body: JSON.stringify({ paths: paths ?? null }),
     }),
 
-  commit: (message: string, stageAll = false) =>
-    request<{ commit: { hash: string; short_hash: string; message: string }; repo: RepoStatus }>(
-      '/api/commit',
-      {
-        method: 'POST',
-        body: JSON.stringify({ message, stage_all: stageAll }),
-      }
-    ),
+  commit: (message: string, stageAll = false, amend = false) =>
+    request<{
+      commit: { hash: string; short_hash: string; message: string; amended?: boolean }
+      repo: RepoStatus
+    }>('/api/commit', {
+      method: 'POST',
+      body: JSON.stringify({ message, stage_all: stageAll, amend }),
+    }),
 
   discard: (path: string) =>
     request<RepoStatus>('/api/discard', {
@@ -119,6 +120,15 @@ export const api = {
     request<{ restored: { path: string; restored_from: string }; repo: RepoStatus }>('/api/restore', {
       method: 'POST',
       body: JSON.stringify({ path, ref }),
+    }),
+
+  revertChange: (path: string, base: string, target: RevertTarget) =>
+    request<{
+      reverted: { path: string; base: string; summary: string; size_bytes: number }
+      repo: RepoStatus
+    }>('/api/revert-change', {
+      method: 'POST',
+      body: JSON.stringify({ path, base, target }),
     }),
 
   upload: (files: FileList | File[], subdir = '') => {
@@ -186,10 +196,28 @@ export const api = {
       body: JSON.stringify({ remote, branch: branch || null }),
     }),
 
-  pushRemote: (remote = 'origin', branch?: string) =>
-    request<{ result: { remote: string; branch: string; output: string }; repo: RepoStatus }>('/api/push', {
+  pushRemote: (
+    remote = 'origin',
+    branch?: string,
+    options?: { force?: boolean; forceWithLease?: boolean }
+  ) =>
+    request<{
+      result: {
+        remote: string
+        branch: string
+        force?: boolean
+        force_with_lease?: boolean
+        output: string
+      }
+      repo: RepoStatus
+    }>('/api/push', {
       method: 'POST',
-      body: JSON.stringify({ remote, branch: branch || null }),
+      body: JSON.stringify({
+        remote,
+        branch: branch || null,
+        force: options?.force ?? false,
+        force_with_lease: options?.forceWithLease ?? false,
+      }),
     }),
 
   saveGroups: (groups: DocumentGroup[]) =>

@@ -419,16 +419,30 @@ class DocGitRepo:
             safe = [self._safe_rel_path(p) for p in paths]
             self._run_git(["reset", "HEAD", "--"] + safe)
 
-    def commit(self, message: str, stage_all: bool = False) -> dict[str, Any]:
-        msg = message.strip()
-        if not msg:
+    def commit(self, message: str = "", stage_all: bool = False, amend: bool = False) -> dict[str, Any]:
+        msg = (message or "").strip()
+        if amend:
+            if not self.has_commits():
+                raise GitError("Cannot amend — no commits exist yet.")
+        elif not msg:
             raise ValueError("Commit message cannot be empty.")
+
         if stage_all:
             self.stage()
-        self._run_git(["commit", "-m", msg])
+
+        args = ["commit"]
+        if amend:
+            args.append("--amend")
+        if msg:
+            args.extend(["-m", msg])
+        else:
+            args.append("--no-edit")
+
+        self._run_git(args)
         sha = self._git_text(["rev-parse", "HEAD"]).strip()
         short_sha = self._git_text(["rev-parse", "--short", "HEAD"]).strip()
-        return {"hash": sha, "short_hash": short_sha, "message": msg}
+        final_msg = self._git_text(["log", "-1", "--format=%s"]).strip()
+        return {"hash": sha, "short_hash": short_sha, "message": final_msg, "amended": amend}
 
     def save_uploaded_file(self, rel_path: str, content: bytes) -> dict[str, Any]:
         safe = self._safe_rel_path(rel_path)
@@ -721,7 +735,14 @@ class DocGitRepo:
                 )
         return {"remote_ref": remote_ref, "commits": commits, "files": files}
 
-    def push(self, remote: str = "origin", branch: str | None = None, set_upstream: bool = True) -> dict[str, Any]:
+    def push(
+        self,
+        remote: str = "origin",
+        branch: str | None = None,
+        set_upstream: bool = True,
+        force: bool = False,
+        force_with_lease: bool = False,
+    ) -> dict[str, Any]:
         remotes = {r["name"] for r in self.list_remotes()}
         if remote not in remotes:
             raise GitError(f"Remote '{remote}' is not configured.")
@@ -729,6 +750,10 @@ class DocGitRepo:
             raise GitError("Nothing to push yet — make an initial commit first.")
         target_branch = branch or self.get_current_branch()
         args = ["push"]
+        if force_with_lease:
+            args.append("--force-with-lease")
+        elif force:
+            args.append("--force")
         if set_upstream:
             args.append("-u")
         args.extend([remote, target_branch])
@@ -740,6 +765,8 @@ class DocGitRepo:
         return {
             "remote": remote,
             "branch": target_branch,
+            "force": force,
+            "force_with_lease": force_with_lease,
             "output": output or f"Pushed {target_branch} to {remote}.",
             "upstream": self.get_upstream_info(),
         }

@@ -90,6 +90,58 @@ export interface RepoStatus {
   incoming?: IncomingInfo
 }
 
+export type RevertTarget =
+  | { kind: 'sheet_cell'; sheet: string; row: number; col: string }
+  | { kind: 'sheet_row'; sheet: string; row: number }
+  | {
+      kind: 'docx_block'
+      action: 'modified' | 'add' | 'del'
+      base_body_index?: number | null
+      compare_body_index?: number | null
+      insert_before_compare_body_index?: number | null
+      block_kind?: string
+    }
+  | {
+      kind: 'docx_table_cell'
+      base_body_index: number
+      compare_body_index: number
+      row_index: number
+      col_index: number
+    }
+  | {
+      kind: 'docx_table_row'
+      base_body_index: number
+      compare_body_index: number
+      row_index: number
+    }
+  | {
+      kind: 'pptx_item'
+      action: 'modified' | 'add' | 'del'
+      item_kind: 'title' | 'shape_para' | 'table_row' | 'notes'
+      slide_index?: number | null
+      shape_index?: number | null
+      para_index?: number | null
+      row_index?: number | null
+      base_slide_index?: number | null
+      base_shape_index?: number | null
+      base_para_index?: number | null
+      base_row_index?: number | null
+    }
+  | {
+      kind: 'text_line'
+      action: 'modified' | 'add' | 'del'
+      left_line?: number | null
+      right_line?: number | null
+      insert_before_right_line?: number | null
+    }
+  | {
+      kind: 'text_hunk'
+      base_start: number
+      base_end: number
+      compare_start: number
+      compare_end: number
+    }
+
 export interface TextSpan {
   kind: 'equal' | 'add' | 'del'
   text: string
@@ -104,6 +156,8 @@ export interface SideBySideRow {
   right_text: string
   left_spans: TextSpan[]
   right_spans: TextSpan[]
+  revert_target?: RevertTarget | null
+  hunk_revert_target?: RevertTarget | null
 }
 
 export interface InlineRow {
@@ -114,6 +168,8 @@ export interface InlineRow {
   text: string
   old_text?: string
   spans: TextSpan[]
+  revert_target?: RevertTarget | null
+  hunk_revert_target?: RevertTarget | null
 }
 
 export interface DiffSectionNav {
@@ -163,6 +219,7 @@ export interface DiffPayload {
   compare_exists: boolean
   is_binary_only: boolean
   is_identical: boolean
+  can_partial_revert?: boolean
   stats: {
     additions: number
     deletions: number
@@ -217,6 +274,33 @@ export interface VisualDiffPayload {
   pages: VisualPageDiff[]
 }
 
+export interface RichTableCellDiff {
+  col_index: number
+  status: 'equal' | 'add' | 'del' | 'modified'
+  old_text: string
+  new_text: string
+  old_bg: string | null
+  new_bg: string | null
+  left_html: string
+  right_html: string
+  inline_html: string
+  revert_target?: RevertTarget | null
+}
+
+export interface RichTableRowDiff {
+  row_index: number
+  is_header: boolean
+  status: 'equal' | 'add' | 'del' | 'modified'
+  revert_target?: RevertTarget | null
+  cells: RichTableCellDiff[]
+}
+
+export interface RichTableDiff {
+  base_body_index: number
+  compare_body_index: number
+  rows: RichTableRowDiff[]
+}
+
 export interface RichHtmlBlock {
   index: number
   status: 'equal' | 'add' | 'del' | 'modified'
@@ -224,6 +308,8 @@ export interface RichHtmlBlock {
   left_html: string
   right_html: string
   inline_html: string
+  revert_target?: RevertTarget | null
+  table_diff?: RichTableDiff | null
 }
 
 export interface RichHtmlDiffPayload {

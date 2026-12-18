@@ -94,6 +94,7 @@ class ExtractedDocument:
     metadata: dict[str, Any] = field(default_factory=dict)
     is_binary_only: bool = False
     error: str | None = None
+    line_targets: list[dict[str, Any] | None] | None = None
 
     def to_plain_text(self) -> str:
         return "\n".join(self.lines)
@@ -224,6 +225,22 @@ def _iter_docx_block_items(doc: Any):
             yield ("table", Table(child, doc))
 
 
+def _iter_docx_indexed_block_items(doc: Any):
+    """Yield (body_child_index, kind, item) for paragraphs and tables in body order."""
+    from docx.document import Document as DocxDocument
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    parent_elm = doc.element.body if isinstance(doc, DocxDocument) else doc._element
+    for body_idx, child in enumerate(parent_elm.iterchildren()):
+        if isinstance(child, CT_P):
+            yield (body_idx, "paragraph", Paragraph(child, doc))
+        elif isinstance(child, CT_Tbl):
+            yield (body_idx, "table", Table(child, doc))
+
+
 def _extract_docx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) -> ExtractedDocument:
     from docx import Document
 
@@ -235,6 +252,7 @@ def _extract_docx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
         meta["author"] = props.author
 
     lines: list[str] = []
+    line_targets: list[dict[str, Any] | None] = []
     sections: list[DocumentSection] = []
     current_section_title = "Document Start"
     current_section_start = 1
@@ -257,7 +275,7 @@ def _extract_docx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
             )
             current_section_lines = []
 
-    for kind, item in _iter_docx_block_items(doc):
+    for body_idx, kind, item in _iter_docx_indexed_block_items(doc):
         if kind == "paragraph":
             text = item.text.strip()
             if not text:
@@ -275,24 +293,29 @@ def _extract_docx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
                 current_section_title = text
                 current_section_start = len(lines) + 1
                 lines.append(formatted)
+                line_targets.append({"kind": "docx_block", "body_index": body_idx, "block_kind": "heading"})
                 current_section_lines.append(formatted)
             elif "list" in style_name:
                 formatted = f"- {text}"
                 lines.append(formatted)
+                line_targets.append({"kind": "docx_block", "body_index": body_idx, "block_kind": "paragraph"})
                 current_section_lines.append(formatted)
             else:
                 for subline in text.splitlines():
                     lines.append(subline)
+                    line_targets.append({"kind": "docx_block", "body_index": body_idx, "block_kind": "paragraph"})
                     current_section_lines.append(subline)
         elif kind == "table":
             table_count += 1
             header_line = f"[Table {table_count}]"
             lines.append(header_line)
+            line_targets.append({"kind": "docx_block", "body_index": body_idx, "block_kind": "table"})
             current_section_lines.append(header_line)
-            for row in item.rows:
+            for r_idx, row in enumerate(item.rows):
                 cells = [" ".join(cell.text.split()) for cell in row.cells]
                 row_line = "| " + " | ".join(cells) + " |"
                 lines.append(row_line)
+                line_targets.append({"kind": "docx_table_row", "body_index": body_idx, "row_index": r_idx})
                 current_section_lines.append(row_line)
 
     flush_section(len(sections) + 1)
@@ -306,6 +329,7 @@ def _extract_docx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
         lines=lines,
         sections=sections,
         metadata=meta,
+        line_targets=line_targets,
     )
 
 
@@ -539,34 +563,60 @@ def _extract_pptx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
     meta["slides"] = len(prs.slides)
 
     lines: list[str] = []
+    line_targets: list[dict[str, Any] | None] = []
     sections: list[DocumentSection] = []
 
     for idx, slide in enumerate(prs.slides, start=1):
         start_line = len(lines) + 1
         title_text = ""
-        if slide.shapes.title and slide.shapes.title.has_text_frame:
+        has_title = bool(slide.shapes.title and slide.shapes.title.has_text_frame)
+        if has_title:
             title_text = slide.shapes.title.text_frame.text.strip()
         sec_title = f"Slide {idx}: {title_text}" if title_text else f"Slide {idx}"
         sec_lines = [f"=== {sec_title} ==="]
+        sec_targets: list[dict[str, Any] | None] = [
+            {"kind": "pptx_item", "slide_index": idx - 1, "item_kind": "title"} if has_title else None
+        ]
 
-        for shape in slide.shapes:
+        for s_idx, shape in enumerate(slide.shapes):
             if shape.has_text_frame:
-                for p in shape.text_frame.paragraphs:
+                for p_idx, p in enumerate(shape.text_frame.paragraphs):
                     t = p.text.strip()
                     if t and t != title_text:
                         sec_lines.append(t)
+                        sec_targets.append(
+                            {
+                                "kind": "pptx_item",
+                                "slide_index": idx - 1,
+                                "item_kind": "shape_para",
+                                "shape_index": s_idx,
+                                "para_index": p_idx,
+                            }
+                        )
             if shape.has_table:
                 sec_lines.append("[Slide Table]")
-                for row in shape.table.rows:
+                sec_targets.append(None)
+                for r_idx, row in enumerate(shape.table.rows):
                     cells = [" ".join(c.text.split()) for c in row.cells]
                     sec_lines.append("| " + " | ".join(cells) + " |")
+                    sec_targets.append(
+                        {
+                            "kind": "pptx_item",
+                            "slide_index": idx - 1,
+                            "item_kind": "table_row",
+                            "shape_index": s_idx,
+                            "row_index": r_idx,
+                        }
+                    )
 
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
             notes = slide.notes_slide.notes_text_frame.text.strip()
             if notes:
                 sec_lines.append(f"[Speaker Notes] {notes}")
+                sec_targets.append({"kind": "pptx_item", "slide_index": idx - 1, "item_kind": "notes"})
 
         lines.extend(sec_lines)
+        line_targets.extend(sec_targets)
         sections.append(
             DocumentSection(
                 id=f"slide-{idx}",
@@ -585,6 +635,7 @@ def _extract_pptx(data: bytes, filename: str, ext: str, meta: dict[str, Any]) ->
         lines=lines,
         sections=sections,
         metadata=meta,
+        line_targets=line_targets,
     )
 
 

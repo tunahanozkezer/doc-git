@@ -127,17 +127,19 @@ def add(
 
 @app.command()
 def commit(
-    message: str = typer.Option(..., "--message", "-m", help="Commit message describing document changes."),
+    message: Optional[str] = typer.Option(None, "--message", "-m", help="Commit message describing document changes."),
     all_changes: bool = typer.Option(False, "--all", "-a", help="Stage all changes before committing."),
+    amend: bool = typer.Option(False, "--amend", help="Amend the previous commit instead of creating a new one."),
     repo_path: Optional[Path] = typer.Option(None, "--repo", "-C", help="Repository path."),
 ) -> None:
-    """Record a new version snapshot of staged documents."""
+    """Record a new version snapshot of staged documents (or amend the latest commit)."""
     repo = _get_repo(repo_path)
     try:
-        res = repo.commit(message, stage_all=all_changes)
+        res = repo.commit(message or "", stage_all=all_changes, amend=amend)
     except (GitError, ValueError) as exc:
         _fail(str(exc))
-    console.print(f"[bold green]Committed {res['short_hash']}:[/bold green] {res['message']}")
+    verb = "Amended" if res.get("amended") else "Committed"
+    console.print(f"[bold green]{verb} {res['short_hash']}:[/bold green] {res['message']}")
 
 
 @app.command()
@@ -238,15 +240,18 @@ def diff(
 def push(
     remote: str = typer.Argument("origin", help="Remote name."),
     branch: Optional[str] = typer.Argument(None, help="Branch name (defaults to current branch)."),
+    force: bool = typer.Option(False, "--force", "-f", help="Force push (overwrite remote branch)."),
+    force_with_lease: bool = typer.Option(False, "--force-with-lease", help="Force push safely with --force-with-lease."),
     repo_path: Optional[Path] = typer.Option(None, "--repo", "-C", help="Repository path."),
 ) -> None:
     """Push committed documents to a Git remote."""
     repo = _get_repo(repo_path)
     try:
-        res = repo.push(remote=remote, branch=branch)
+        res = repo.push(remote=remote, branch=branch, force=force, force_with_lease=force_with_lease)
     except GitError as exc:
         _fail(str(exc))
-    console.print(f"[bold green]Pushed {res['branch']} -> {res['remote']}[/bold green]")
+    mode = " (force-with-lease)" if force_with_lease else " (force)" if force else ""
+    console.print(f"[bold green]Pushed{mode} {res['branch']} -> {res['remote']}[/bold green]")
     if res["output"]:
         console.print(f"[dim]{res['output']}[/dim]")
 

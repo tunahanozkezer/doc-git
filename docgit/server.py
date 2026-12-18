@@ -20,6 +20,7 @@ from docgit.demo import create_demo_workspace
 from docgit.diff_engine import diff_raw_bytes
 from docgit.extractors import SUPPORTED_EXTENSIONS, extract_document
 from docgit.git_engine import DocGitRepo, GitError, is_temp_lock_file
+from docgit.partial_revert import PartialRevertError, revert_document_change
 from docgit.projects import ProjectRegistry
 from docgit.rich_html import compute_rich_html_diff
 from docgit.visual_renderer import (
@@ -58,13 +59,20 @@ class PathsRequest(BaseModel):
 
 
 class CommitRequest(BaseModel):
-    message: str
+    message: str = ""
     stage_all: bool = False
+    amend: bool = False
 
 
 class RestoreRequest(BaseModel):
     path: str
     ref: str = "HEAD"
+
+
+class RevertChangeRequest(BaseModel):
+    path: str
+    base: str = "HEAD"
+    target: dict[str, Any]
 
 
 class DiscardRequest(BaseModel):
@@ -93,6 +101,8 @@ class LocalBareRemoteRequest(BaseModel):
 class SyncRequest(BaseModel):
     remote: str = "origin"
     branch: str | None = None
+    force: bool = False
+    force_with_lease: bool = False
 
 
 class DocumentGroup(BaseModel):
@@ -358,7 +368,7 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
     def create_commit(req: CommitRequest) -> dict[str, Any]:
         repo = require_git_repo()
         try:
-            result = repo.commit(req.message, stage_all=req.stage_all)
+            result = repo.commit(req.message, stage_all=req.stage_all, amend=req.amend)
         except (GitError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"commit": result, "repo": get_repo_status()}
@@ -380,6 +390,33 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         except (GitError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"restored": info, "repo": get_repo_status()}
+
+    @app.post("/api/revert-change")
+    def revert_change(req: RevertChangeRequest) -> dict[str, Any]:
+        repo = require_git_repo()
+        try:
+            safe_path = repo._safe_rel_path(req.path)
+            base_bytes = repo.read_file_at_ref(safe_path, req.base)
+            working_bytes = repo.read_file_at_ref(safe_path, "WORKING")
+            new_bytes, summary = revert_document_change(
+                base_bytes=base_bytes,
+                working_bytes=working_bytes,
+                filename=safe_path,
+                target=req.target,
+            )
+            target_file = repo.root / safe_path
+            target_file.write_bytes(new_bytes)
+        except (PartialRevertError, GitError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "reverted": {
+                "path": safe_path,
+                "base": req.base,
+                "summary": summary,
+                "size_bytes": len(new_bytes),
+            },
+            "repo": get_repo_status(),
+        }
 
     @app.post("/api/upload")
     async def upload_documents(
@@ -606,7 +643,12 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
     def push_remote(req: SyncRequest) -> dict[str, Any]:
         repo = require_git_repo()
         try:
-            result = repo.push(remote=req.remote, branch=req.branch)
+            result = repo.push(
+                remote=req.remote,
+                branch=req.branch,
+                force=req.force,
+                force_with_lease=req.force_with_lease,
+            )
         except GitError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"result": result, "repo": get_repo_status()}

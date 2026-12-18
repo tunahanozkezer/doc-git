@@ -321,4 +321,229 @@ def test_ignores_office_temp_lock_files(tmp_path: Path):
     assert "~$Report.docx" not in tracked
 
 
+def test_partial_revert_xlsx_cell_and_row_and_csv():
+    from docgit.demo import _make_xlsx_working
+    from docgit.partial_revert import revert_document_change
+
+    base_xlsx = _make_xlsx_v2()
+    work_xlsx = _make_xlsx_working()
+
+    # In Budget sheet:
+    # Row 2 Col C changed from 44000 -> 46500
+    # Row 3 Col E changed from "Approved" -> "Completed"
+    before = diff_raw_bytes(base_xlsx, work_xlsx, "Q4_Budget_Forecast.xlsx", "HEAD", "WORKING")
+    assert before["can_partial_revert"] is True
+    budget_before = next(s for s in before["sheet_diffs"] if s["name"] == "Budget")
+    assert budget_before["rows"][1]["cells"][2]["old_value"] == "44000"
+    assert budget_before["rows"][1]["cells"][2]["new_value"] == "46500"
+    assert budget_before["rows"][2]["cells"][4]["old_value"] == "Approved"
+    assert budget_before["rows"][2]["cells"][4]["new_value"] == "Completed"
+
+    # Revert ONLY cell C2 in Budget sheet!
+    reverted_bytes, summary = revert_document_change(
+        base_xlsx,
+        work_xlsx,
+        "Q4_Budget_Forecast.xlsx",
+        {"kind": "sheet_cell", "sheet": "Budget", "row": 2, "col": "C"},
+    )
+    assert "C2" in summary
+    after = diff_raw_bytes(base_xlsx, reverted_bytes, "Q4_Budget_Forecast.xlsx", "HEAD", "WORKING")
+    budget_after = next(s for s in after["sheet_diffs"] if s["name"] == "Budget")
+    # Cell C2 is now reverted back to 44000 (equal)
+    assert budget_after["rows"][1]["cells"][2]["status"] == "equal"
+    assert budget_after["rows"][1]["cells"][2]["new_value"] == "44000"
+    # Other cell edits remain untouched!
+    assert budget_after["rows"][2]["cells"][4]["status"] == "modified"
+    assert budget_after["rows"][2]["cells"][4]["new_value"] == "Completed"
+
+    # Revert entire row 4 in Headcount sheet (Solutions 9 -> 10)
+    reverted_row_bytes, row_summary = revert_document_change(
+        base_xlsx,
+        reverted_bytes,
+        "Q4_Budget_Forecast.xlsx",
+        {"kind": "sheet_row", "sheet": "Headcount", "row": 4},
+    )
+    assert "row 4" in row_summary
+    after_row = diff_raw_bytes(base_xlsx, reverted_row_bytes, "Q4_Budget_Forecast.xlsx", "HEAD", "WORKING")
+    hc_after = next(s for s in after_row["sheet_diffs"] if s["name"] == "Headcount")
+    assert hc_after["status"] == "equal"
+    # Budget row 3 col E still untouched
+    budget_after2 = next(s for s in after_row["sheet_diffs"] if s["name"] == "Budget")
+    assert budget_after2["rows"][2]["cells"][4]["new_value"] == "Completed"
+
+    # CSV single-cell revert
+    csv_base = b"Item,Cost,Owner\nCloud,100,Ops\nSupport,50,CS\n"
+    csv_work = b"Item,Cost,Owner\nCloud,150,Ops\nSupport,75,Sales\n"
+    csv_rev, _ = revert_document_change(
+        csv_base,
+        csv_work,
+        "costs.csv",
+        {"kind": "sheet_cell", "sheet": "costs", "row": 2, "col": "B"},
+    )
+    assert b"Cloud,100,Ops" in csv_rev
+    assert b"Support,75,Sales" in csv_rev
+
+
+def test_partial_revert_docx_blocks_images_and_table_cells():
+    from docgit.demo import _make_docx_working
+    from docgit.partial_revert import revert_document_change
+    from docgit.rich_html import compute_rich_html_diff
+
+    base_docx = _make_docx_v2()
+    work_docx = _make_docx_working()
+
+    rich = compute_rich_html_diff(base_docx, work_docx, "Q4_Launch_Plan.docx")
+    assert rich["available"] is True
+
+    # 1. Revert a single modified table cell (Partner Readiness Workshop date: Nov 18 -> Nov 20)
+    tbl_block = next(b for b in rich["blocks"] if b["kind"] == "table" and b["status"] == "modified")
+    assert tbl_block.get("table_diff") is not None
+    mod_cell = None
+    for row in tbl_block["table_diff"]["rows"]:
+        for cell in row["cells"]:
+            if cell["status"] == "modified" and cell.get("revert_target"):
+                mod_cell = cell
+                break
+        if mod_cell:
+            break
+    assert mod_cell is not None
+    assert "Nov 20, 2026" in mod_cell["old_text"]
+    assert "Nov 18, 2026" in mod_cell["new_text"]
+
+    after_cell_bytes, _ = revert_document_change(
+        base_docx,
+        work_docx,
+        "Q4_Launch_Plan.docx",
+        mod_cell["revert_target"],
+    )
+    rich_after_cell = compute_rich_html_diff(base_docx, after_cell_bytes, "Q4_Launch_Plan.docx")
+    # Table should now be equal!
+    tbl_after = next(b for b in rich_after_cell["blocks"] if b["kind"] == "table")
+    assert tbl_after["status"] == "equal"
+    # Other paragraph edits (e.g. $152,500) must still be present!
+    doc_after_cell = extract_document(after_cell_bytes, "Q4_Launch_Plan.docx")
+    assert any("$152,500" in line for line in doc_after_cell.lines)
+
+    # 2. Revert an added paragraph (Post-Launch Review body)
+    added_para = next(b for b in rich_after_cell["blocks"] if b["status"] == "add" and b["kind"] == "paragraph")
+    after_add_rev, _ = revert_document_change(
+        base_docx,
+        after_cell_bytes,
+        "Q4_Launch_Plan.docx",
+        added_para["revert_target"],
+    )
+    doc_after_add = extract_document(after_add_rev, "Q4_Launch_Plan.docx")
+    assert not any("retrospective 14 days" in line for line in doc_after_add.lines)
+    assert any("$152,500" in line for line in doc_after_add.lines)
+
+    # 3. Revert a modified embedded image (verifies image relationship migration!)
+    rich_before_img = compute_rich_html_diff(base_docx, after_add_rev, "Q4_Launch_Plan.docx")
+    img_block = next(b for b in rich_before_img["blocks"] if b["kind"] == "image" and b["status"] == "modified")
+    after_img_rev, _ = revert_document_change(
+        base_docx,
+        after_add_rev,
+        "Q4_Launch_Plan.docx",
+        img_block["revert_target"],
+    )
+    rich_after_img = compute_rich_html_diff(base_docx, after_img_rev, "Q4_Launch_Plan.docx")
+    img_after = next(b for b in rich_after_img["blocks"] if b["kind"] == "image")
+    assert img_after["status"] == "equal"
+
+
+def test_partial_revert_text_and_pptx():
+    from docgit.partial_revert import revert_document_change
+
+    # 1. Text line & hunk revert
+    base_md = b"# Notes\r\nAlpha\r\nBeta\r\nGamma\r\n"
+    work_md = b"# Notes\r\nAlpha edited\r\nBeta\r\nGamma edited\r\nDelta added\r\n"
+    diff_md = diff_raw_bytes(base_md, work_md, "notes.md", "HEAD", "WORKING")
+    first_mod = next(r for r in diff_md["inline"] if r["status"] == "modified")
+    rev_md, _ = revert_document_change(base_md, work_md, "notes.md", first_mod["revert_target"])
+    assert rev_md == b"# Notes\r\nAlpha\r\nBeta\r\nGamma edited\r\nDelta added\r\n"
+
+    # 2. PowerPoint slide title & bullet revert
+    p1 = _make_pptx("Draft 1", ["Alpha", "Beta"], "$1.0M")
+    p2 = _make_pptx("Draft 2", ["Alpha", "Gamma"], "$1.5M")
+    diff_pptx = diff_raw_bytes(p1, p2, "deck.pptx", "HEAD", "WORKING")
+    mod_bullet = next(
+        r for r in diff_pptx["inline"] if r["status"] == "modified" and r.get("revert_target") and r["revert_target"]["item_kind"] == "shape_para" and "Gamma" in r["text"]
+    )
+    rev_pptx, _ = revert_document_change(p1, p2, "deck.pptx", mod_bullet["revert_target"])
+    doc_rev = extract_document(rev_pptx, "deck.pptx")
+    assert any("Beta" in line for line in doc_rev.lines)
+    assert any("Draft 2" in line for line in doc_rev.lines)
+
+
+def test_amend_commit_and_force_push_and_revert_api(tmp_path: Path):
+    repo_dir = tmp_path / "repo"
+    bare_dir = tmp_path / "remote.git"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+    repo.create_local_bare_remote("origin", bare_dir)
+
+    (repo_dir / "budget.xlsx").write_bytes(_make_xlsx_v1())
+    (repo_dir / "notes.md").write_text("Line 1\nLine 2\n", encoding="utf-8")
+    repo.stage()
+    c1 = repo.commit("Initial budget and notes")
+    repo.push("origin", "main")
+
+    # Modify notes and amend the commit with a new message
+    (repo_dir / "notes.md").write_text("Line 1\nLine 2 updated\n", encoding="utf-8")
+    c1_amended = repo.commit("Initial budget and updated notes", stage_all=True, amend=True)
+    assert c1_amended["amended"] is True
+    assert c1_amended["hash"] != c1["hash"]
+    assert len(repo.get_log()) == 1
+
+    # Normal push should fail because history diverged after amend
+    import pytest
+    from docgit.git_engine import GitError
+
+    with pytest.raises(GitError):
+        repo.push("origin", "main")
+
+    # Force push with lease should succeed!
+    fp_res = repo.push("origin", "main", force_with_lease=True)
+    assert fp_res["force_with_lease"] is True
+    assert repo.get_upstream_info()["ahead"] == 0
+
+    # Test API endpoints: /api/commit (amend), /api/push (force), /api/revert-change
+    app = create_app(repo_path=repo_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    # Modify budget.xlsx in working tree
+    (repo_dir / "budget.xlsx").write_bytes(_make_xlsx_v2())
+    rev_resp = client.post(
+        "/api/revert-change",
+        json={
+            "path": "budget.xlsx",
+            "base": "HEAD",
+            "target": {"kind": "sheet_cell", "sheet": "Budget", "row": 2, "col": "C"},
+        },
+    )
+    assert rev_resp.status_code == 200
+    assert "C2" in rev_resp.json()["reverted"]["summary"]
+
+    # Verify via /api/diff that C2 is equal (35000) while C3 is still modified (18000 -> 22000)
+    d_resp = client.get("/api/diff", params={"path": "budget.xlsx", "base": "HEAD", "compare": "WORKING"})
+    assert d_resp.status_code == 200
+    budget_sheet = next(s for s in d_resp.json()["sheet_diffs"] if s["name"] == "Budget")
+    assert budget_sheet["rows"][1]["cells"][2]["status"] == "equal"
+    assert budget_sheet["rows"][2]["cells"][2]["status"] == "modified"
+
+    # Amend via API (message-only edit after staging budget)
+    amend_resp = client.post(
+        "/api/commit",
+        json={"message": "Amended via API", "stage_all": True, "amend": True},
+    )
+    assert amend_resp.status_code == 200
+    assert amend_resp.json()["commit"]["amended"] is True
+    assert amend_resp.json()["commit"]["message"] == "Amended via API"
+
+    # Force push (--force) via API
+    push_resp = client.post("/api/push", json={"remote": "origin", "force": True})
+    assert push_resp.status_code == 200
+    assert push_resp.json()["result"]["force"] is True
+
+
+
 

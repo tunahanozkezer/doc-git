@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import {
+  AlertTriangle,
   CloudDownload,
   CloudUpload,
   FolderGit2,
@@ -21,7 +22,7 @@ interface SyncPanelProps {
   busyAction: string | null
   onFetch: (remote: string) => Promise<void>
   onPull: (remote: string) => Promise<void>
-  onPush: (remote: string) => Promise<void>
+  onPush: (remote: string, options?: { force?: boolean; forceWithLease?: boolean }) => Promise<void>
   onAddRemote: (name: string, url: string) => Promise<void>
   onRemoveRemote: (name: string) => Promise<void>
   onCreateLocalRemote: (name: string) => Promise<void>
@@ -176,14 +177,36 @@ export function SyncPanel({
                 Publish your local commits on <code className="font-mono">{repo.branch}</code> to <code className="font-mono">{activeRemote}</code> so teammates can fetch them.
               </p>
             </div>
-            <button
-              disabled={!hasRemotes || !repo.has_commits || busyAction !== null}
-              onClick={() => onPush(activeRemote)}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition"
-            >
-              {busyAction === 'push' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CloudUpload className="w-3.5 h-3.5" />}
-              Push to {activeRemote}
-            </button>
+            <div className="space-y-1.5">
+              <button
+                disabled={!hasRemotes || !repo.has_commits || busyAction !== null}
+                onClick={() => onPush(activeRemote)}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition"
+              >
+                {busyAction === 'push' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CloudUpload className="w-3.5 h-3.5" />}
+                Push to {activeRemote}
+              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  disabled={!hasRemotes || !repo.has_commits || busyAction !== null}
+                  onClick={() => onPush(activeRemote, { forceWithLease: true })}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50 transition"
+                  title="Force push safely with --force-with-lease (recommended after amend)"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Force (Lease)
+                </button>
+                <button
+                  disabled={!hasRemotes || !repo.has_commits || busyAction !== null}
+                  onClick={() => onPush(activeRemote, { force: true })}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 text-[11px] font-semibold hover:bg-rose-100 dark:hover:bg-rose-900/60 disabled:opacity-50 transition"
+                  title="Force push unconditionally with --force"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Force Push
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 

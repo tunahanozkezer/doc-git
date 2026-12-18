@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
   CloudDownload,
   CloudUpload,
   FileDiff,
@@ -28,7 +30,7 @@ import { HistoryView } from './components/HistoryView'
 import { ProjectSwitcher } from './components/ProjectSwitcher'
 import { RepoModal } from './components/RepoModal'
 import { SyncPanel } from './components/SyncPanel'
-import type { CommitInfo, DocumentGroup, ProjectInfo, RepoStatus } from './types'
+import type { CommitInfo, DocumentGroup, ProjectInfo, RepoStatus, RevertTarget } from './types'
 
 type SidebarTab = 'changes' | 'docs' | 'history' | 'sync'
 
@@ -85,13 +87,16 @@ export default function App() {
 
   // Commit box
   const [commitMsg, setCommitMsg] = useState('')
+  const [amendMode, setAmendMode] = useState(false)
   const [committing, setCommitting] = useState(false)
 
   // Modals & Popovers
   const [showRepoModal, setShowRepoModal] = useState(false)
   const [showGroupsModal, setShowGroupsModal] = useState(false)
   const [showBranchPopover, setShowBranchPopover] = useState(false)
+  const [showPushMenu, setShowPushMenu] = useState(false)
   const [newBranchName, setNewBranchName] = useState('')
+  const lastLocalWriteRef = useRef<number>(0)
 
   // Sync & Upload state
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -212,7 +217,7 @@ export default function App() {
             }
 
             const visibleEdited = changedPaths.filter((p) => !p.startsWith('.git'))
-            if (visibleEdited.length > 0) {
+            if (visibleEdited.length > 0 && Date.now() - lastLocalWriteRef.current > 2000) {
               const summary =
                 visibleEdited.length === 1
                   ? visibleEdited[0]
@@ -370,19 +375,24 @@ export default function App() {
   }
 
   const handleCommit = async (stageAll = false) => {
-    if (!commitMsg.trim()) {
+    if (!amendMode && !commitMsg.trim()) {
       notify('Enter a commit message first.', 'error')
       return
     }
     setCommitting(true)
     try {
-      const res = await api.commit(commitMsg.trim(), stageAll)
+      const res = await api.commit(commitMsg.trim(), stageAll, amendMode)
+      const wasAmend = amendMode
       setCommitMsg('')
+      setAmendMode(false)
       setRepo(res.repo)
       const hist = await api.getCommits(undefined, 60)
       setCommits(hist.commits)
       loadProjects()
-      notify(`Committed ${res.commit.short_hash}: ${res.commit.message}`, 'success')
+      notify(
+        `${wasAmend ? 'Amended' : 'Committed'} ${res.commit.short_hash}: ${res.commit.message}`,
+        'success'
+      )
       if (selectedFile) {
         setBaseRef(hist.commits[0]?.parent ?? 'EMPTY')
         setCompareRef(hist.commits[0]?.hash ?? 'HEAD')
@@ -454,14 +464,50 @@ export default function App() {
     }
   }
 
-  const handlePush = async (remote?: string) => {
+  const handlePush = async (
+    remote?: string,
+    options?: { force?: boolean; forceWithLease?: boolean }
+  ) => {
     const r = remote || repo?.remotes[0]?.name || 'origin'
+    const branch = repo?.branch || 'current branch'
+    setShowPushMenu(false)
+
+    if (options?.forceWithLease) {
+      if (
+        !confirm(
+          `Force push (--force-with-lease) "${branch}" to "${r}"?\n\nThis rewrites remote history (for example after amending a commit) while refusing to overwrite if teammates pushed newer commits.`
+        )
+      ) {
+        return
+      }
+    } else if (options?.force) {
+      if (
+        !confirm(
+          `Force push (--force) "${branch}" to "${r}"?\n\nWARNING: This unconditionally overwrites the remote branch history.`
+        )
+      ) {
+        return
+      }
+    }
+
     setBusyAction('push')
     try {
-      const res = await api.pushRemote(r)
+      const res = await api.pushRemote(r, undefined, options)
       setRepo(res.repo)
-      setSyncLog((prev) => [`$ git push -u ${r} ${res.result.branch}\n${res.result.output}`, ...prev].slice(0, 12))
-      notify(`Pushed ${res.result.branch} to ${r}`, 'success')
+      const flag = options?.forceWithLease
+        ? ' --force-with-lease'
+        : options?.force
+          ? ' --force'
+          : ''
+      setSyncLog((prev) =>
+        [`$ git push${flag} -u ${r} ${res.result.branch}\n${res.result.output}`, ...prev].slice(0, 12)
+      )
+      notify(
+        flag
+          ? `Force pushed (${flag.trim()}) ${res.result.branch} to ${r}`
+          : `Pushed ${res.result.branch} to ${r}`,
+        'success'
+      )
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -515,12 +561,27 @@ export default function App() {
 
   const handleRestoreVersion = async (path: string, ref: string) => {
     try {
+      lastLocalWriteRef.current = Date.now()
       const res = await api.restore(path, ref)
       setRepo(res.repo)
       setBaseRef('HEAD')
       setCompareRef('WORKING')
+      setRefreshToken((t) => t + 1)
       loadProjects()
       notify(`Restored ${path} from ${ref}`, 'success')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleRevertChange = async (path: string, base: string, target: RevertTarget) => {
+    try {
+      lastLocalWriteRef.current = Date.now()
+      const res = await api.revertChange(path, base, target)
+      setRepo(res.repo)
+      setRefreshToken((t) => t + 1)
+      loadProjects()
+      notify(`${res.reverted.summary} (${base})`, 'success')
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
     }
@@ -671,24 +732,63 @@ export default function App() {
                 )}
               </button>
 
-              <button
-                onClick={() => handlePush()}
-                disabled={busyAction !== null || repo.remotes.length === 0 || !repo.has_commits}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-45 transition shadow-sm"
-                title="Push local commits to remote"
-              >
-                {busyAction === 'push' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <CloudUpload className="w-3.5 h-3.5" />
+              <div className="relative inline-flex rounded-lg shadow-sm">
+                <button
+                  onClick={() => handlePush()}
+                  disabled={busyAction !== null || repo.remotes.length === 0 || !repo.has_commits}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-l-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-45 transition"
+                  title="Push local commits to remote"
+                >
+                  {busyAction === 'push' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  Push
+                  {repo.ahead > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-white text-[10px]">
+                      ↑{repo.ahead}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => setShowPushMenu((v) => !v)}
+                  disabled={busyAction !== null || repo.remotes.length === 0 || !repo.has_commits}
+                  className="px-1.5 py-1.5 rounded-r-lg bg-indigo-600 hover:bg-indigo-700 border-l border-indigo-500 text-white disabled:opacity-45 transition"
+                  title="More push options (Force Push)"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+
+                {showPushMenu && (
+                  <div className="absolute right-0 top-full mt-1.5 w-64 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 p-1.5 z-40 space-y-1">
+                    <button
+                      onClick={() => handlePush(undefined, { forceWithLease: true })}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/50 transition"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        Force Push (--force-with-lease)
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Safer force push after amend; blocks if remote has new commits.
+                      </p>
+                    </button>
+                    <button
+                      onClick={() => handlePush(undefined, { force: true })}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 transition"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        Force Push (--force)
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Unconditionally overwrite the remote branch history.
+                      </p>
+                    </button>
+                  </div>
                 )}
-                Push
-                {repo.ahead > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-white text-[10px]">
-                    ↑{repo.ahead}
-                  </span>
-                )}
-              </button>
+              </div>
 
               <button
                 onClick={() => {
@@ -1086,30 +1186,82 @@ export default function App() {
             {/* Commit Box */}
             {tab === 'changes' && (
               <div className="border-t border-slate-200 dark:border-slate-800 p-3 bg-slate-50/70 dark:bg-slate-950/60 space-y-2">
+                {repo.has_commits && (
+                  <label className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={amendMode}
+                        onChange={(e) => {
+                          const checked = e.target.checked
+                          setAmendMode(checked)
+                          if (checked && !commitMsg.trim() && commits[0]?.message) {
+                            setCommitMsg(commits[0].message)
+                          }
+                        }}
+                        className="rounded border-slate-300 dark:border-slate-600 text-amber-600 focus:ring-amber-500/30"
+                      />
+                      Amend last commit
+                    </span>
+                    {commits[0] && (
+                      <code className="font-mono text-[10px] text-slate-400">
+                        {commits[0].short_hash}
+                      </code>
+                    )}
+                  </label>
+                )}
+
+                {amendMode && (
+                  <p className="text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-md px-2 py-1 leading-snug">
+                    Rewrites HEAD commit. If already pushed to remote, use <strong>Force Push</strong> afterwards.
+                  </p>
+                )}
+
                 <textarea
                   rows={2}
                   value={commitMsg}
                   onChange={(e) => setCommitMsg(e.target.value)}
-                  placeholder="Describe your document changes…"
+                  placeholder={
+                    amendMode
+                      ? 'Edit commit message (or leave blank to keep existing)…'
+                      : 'Describe your document changes…'
+                  }
                   className="w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 resize-none focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                 />
                 <div className="flex gap-1.5">
                   <button
-                    disabled={committing || visibleChanges.length === 0 || !commitMsg.trim()}
+                    disabled={
+                      committing ||
+                      (amendMode
+                        ? visibleChanges.length === 0 && !commitMsg.trim()
+                        : visibleChanges.length === 0 || !commitMsg.trim())
+                    }
                     onClick={() => handleCommit(true)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-45 transition"
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-45 transition ${
+                      amendMode
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                    }`}
                   >
                     {committing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    Commit All ({visibleChanges.length})
+                    {amendMode
+                      ? visibleChanges.length > 0
+                        ? `Amend All (${visibleChanges.length})`
+                        : 'Amend Commit'
+                      : `Commit All (${visibleChanges.length})`}
                   </button>
                   {visibleChanges.some((c) => c.staged) && (
                     <button
-                      disabled={committing || !commitMsg.trim()}
+                      disabled={committing || (!amendMode && !commitMsg.trim())}
                       onClick={() => handleCommit(false)}
-                      className="px-2.5 py-2 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/60 disabled:opacity-45 transition"
-                      title="Commit only staged files"
+                      className={`px-2.5 py-2 rounded-lg border text-xs font-semibold disabled:opacity-45 transition ${
+                        amendMode
+                          ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60'
+                          : 'border-indigo-200 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
+                      }`}
+                      title={amendMode ? 'Amend with only staged files' : 'Commit only staged files'}
                     >
-                      Staged
+                      {amendMode ? 'Amend Staged' : 'Staged'}
                     </button>
                   )}
                 </div>
@@ -1174,6 +1326,7 @@ export default function App() {
                   setCompareRef(c)
                 }}
                 onRestoreVersion={handleRestoreVersion}
+                onRevertChange={handleRevertChange}
               />
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center gap-3 bg-white dark:bg-slate-900">

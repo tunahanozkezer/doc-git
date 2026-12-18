@@ -24,7 +24,9 @@ import { api } from '../api'
 import type {
   CommitInfo,
   DiffPayload,
+  RevertTarget,
   RichHtmlDiffPayload,
+  RichTableDiff,
   SheetDiff,
   TextSpan,
   VisualDiffPayload,
@@ -41,6 +43,7 @@ interface DiffViewerProps {
   refreshToken: number
   onChangeRefs: (base: string, compare: string) => void
   onRestoreVersion: (path: string, ref: string) => Promise<void>
+  onRevertChange: (path: string, base: string, target: RevertTarget) => Promise<void>
 }
 
 type ContentMode = 'visual' | 'formatted' | 'grid' | 'text'
@@ -107,6 +110,7 @@ export function DiffViewer({
   refreshToken,
   onChangeRefs,
   onRestoreVersion,
+  onRevertChange,
 }: DiffViewerProps) {
   const [diff, setDiff] = useState<DiffPayload | null>(null)
   const [loading, setLoading] = useState(false)
@@ -125,6 +129,7 @@ export function DiffViewer({
   const [searchQuery, setSearchQuery] = useState('')
   const [activeSheet, setActiveSheet] = useState<string>('')
   const [restoring, setRestoring] = useState(false)
+  const [revertingKey, setRevertingKey] = useState<string | null>(null)
 
   const rowRefs = useRef<Record<number, HTMLElement | null>>({})
 
@@ -293,6 +298,23 @@ export function DiffViewer({
       await onRestoreVersion(filePath, ref)
     } finally {
       setRestoring(false)
+    }
+  }
+
+  const canPartialRevert = Boolean(
+    diff?.can_partial_revert &&
+      compareRef === 'WORKING' &&
+      baseRef !== 'WORKING' &&
+      diff?.compare_exists
+  )
+
+  const handlePartialRevert = async (key: string, target: RevertTarget) => {
+    if (!canPartialRevert || revertingKey) return
+    setRevertingKey(key)
+    try {
+      await onRevertChange(filePath, baseRef, target)
+    } finally {
+      setRevertingKey(null)
     }
   }
 
@@ -597,15 +619,41 @@ export function DiffViewer({
       {/* Main Diff Area */}
       <div className="flex-1 overflow-auto bg-white dark:bg-slate-900">
         {contentMode === 'visual' ? (
-          <VisualDiffPane
-            visual={visual}
-            loading={visualLoading}
-            error={visualError}
-            viewMode={viewMode}
-            onlyChanges={onlyChanges}
-            baseLabel={baseRef}
-            compareLabel={compareRef}
-          />
+          <>
+            {canPartialRevert && !diff?.is_identical && (
+              <div className="px-5 py-2 bg-amber-50/90 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                <span className="inline-flex items-center gap-1.5">
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  {hasSheetDiffs
+                    ? 'Need to revert specific cells or rows back to Base?'
+                    : supportsFormattedHtml
+                      ? 'Need to revert specific paragraphs, images, or table cells back to Base?'
+                      : 'Need to revert specific slide or document lines back to Base?'}
+                </span>
+                <button
+                  onClick={() =>
+                    setContentMode(hasSheetDiffs ? 'grid' : supportsFormattedHtml ? 'formatted' : 'text')
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/50 transition"
+                >
+                  {hasSheetDiffs
+                    ? 'Switch to Sheet Grid'
+                    : supportsFormattedHtml
+                      ? 'Switch to Formatted View'
+                      : 'Switch to Text View'}
+                </button>
+              </div>
+            )}
+            <VisualDiffPane
+              visual={visual}
+              loading={visualLoading}
+              error={visualError}
+              viewMode={viewMode}
+              onlyChanges={onlyChanges}
+              baseLabel={baseRef}
+              compareLabel={compareRef}
+            />
+          </>
         ) : contentMode === 'formatted' ? (
           <FormattedHtmlDiffPane
             richHtml={richHtml}
@@ -614,6 +662,9 @@ export function DiffViewer({
             onlyChanges={onlyChanges}
             baseLabel={baseRef}
             compareLabel={compareRef}
+            canRevert={canPartialRevert}
+            revertingKey={revertingKey}
+            onRevert={handlePartialRevert}
           />
         ) : (
           <>
@@ -642,11 +693,23 @@ export function DiffViewer({
                 searchQuery={searchQuery}
                 baseLabel={baseRef}
                 compareLabel={compareRef}
+                canRevert={canPartialRevert}
+                revertingKey={revertingKey}
+                onRevert={handlePartialRevert}
               />
             )}
 
             {!loading && !error && diff && contentMode === 'text' && (
               <>
+                {canPartialRevert && !diff.is_identical && (
+                  <div className="px-5 py-1.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <RotateCcw className="w-3 h-3 text-rose-500" />
+                    <span>
+                      Click <strong className="text-slate-700 dark:text-slate-200">Revert</strong> on any changed line or block to roll back just that change to{' '}
+                      <code className="font-mono">{baseRef}</code>.
+                    </span>
+                  </div>
+                )}
                 {viewMode === 'side-by-side' ? (
                   <div className="min-w-[700px]">
                     <div className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 sticky top-0 z-10 text-xs font-semibold text-slate-600 dark:text-slate-300">
@@ -691,6 +754,8 @@ export function DiffViewer({
                                 : row.status === 'del'
                                   ? 'bg-slate-50/80 dark:bg-slate-950/60'
                                   : ''
+                          const rowRevKey = `text-sbs-${row.index}`
+                          const hunkRevKey = `text-sbs-hunk-${row.index}`
 
                           return (
                             <div
@@ -698,7 +763,7 @@ export function DiffViewer({
                               ref={(el) => {
                                 rowRefs.current[row.index] = el
                               }}
-                              className="grid grid-cols-2"
+                              className="group grid grid-cols-2"
                             >
                               <div className={`flex border-r border-slate-200 dark:border-slate-800 ${leftBg}`}>
                                 <span className="w-11 shrink-0 select-none text-right pr-2.5 py-1.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200/60 dark:border-slate-800">
@@ -713,8 +778,8 @@ export function DiffViewer({
                                 </div>
                               </div>
 
-                              <div className={`flex ${rightBg}`}>
-                                <span className="w-11 shrink-0 select-none text-right pr-2.5 py-1.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200/60 dark:border-slate-800">
+                              <div className={`flex items-start ${rightBg}`}>
+                                <span className="w-11 shrink-0 select-none text-right pr-2.5 py-1.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200/60 dark:border-slate-800 self-stretch">
                                   {row.right_line ?? ''}
                                 </span>
                                 <div className="px-3 py-1.5 whitespace-pre-wrap break-words flex-1 text-slate-800 dark:text-slate-200">
@@ -724,6 +789,40 @@ export function DiffViewer({
                                     <span className="text-slate-300 select-none"> </span>
                                   )}
                                 </div>
+                                {canPartialRevert && row.status !== 'equal' && (row.revert_target || row.hunk_revert_target) && (
+                                  <div className="shrink-0 flex items-center gap-1 pr-2 py-1 opacity-75 group-hover:opacity-100 transition">
+                                    {row.hunk_revert_target && (
+                                      <button
+                                        onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
+                                        disabled={revertingKey !== null}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
+                                        title={`Revert entire change hunk to ${baseRef}`}
+                                      >
+                                        {revertingKey === hunkRevKey ? (
+                                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                        ) : (
+                                          <RotateCcw className="w-2.5 h-2.5" />
+                                        )}
+                                        Hunk
+                                      </button>
+                                    )}
+                                    {row.revert_target && (
+                                      <button
+                                        onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
+                                        disabled={revertingKey !== null}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
+                                        title={`Revert this change to ${baseRef}`}
+                                      >
+                                        {revertingKey === rowRevKey ? (
+                                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                        ) : (
+                                          <RotateCcw className="w-2.5 h-2.5" />
+                                        )}
+                                        Revert
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           )
@@ -763,6 +862,8 @@ export function DiffViewer({
                               : row.status === 'modified'
                                 ? '~'
                                 : ' '
+                        const rowRevKey = `text-inl-${row.index}`
+                        const hunkRevKey = `text-inl-hunk-${row.index}`
 
                         return (
                           <div
@@ -770,7 +871,7 @@ export function DiffViewer({
                             ref={(el) => {
                               rowRefs.current[row.index] = el
                             }}
-                            className={`flex ${rowBg}`}
+                            className={`group flex items-stretch ${rowBg}`}
                           >
                             <span className="w-10 shrink-0 select-none text-right pr-2 py-1.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 border-r border-slate-100 dark:border-slate-800">
                               {row.left_line ?? ''}
@@ -786,6 +887,40 @@ export function DiffViewer({
                             <div className="px-4 py-1.5 whitespace-pre-wrap break-words flex-1 text-slate-800 dark:text-slate-200">
                               <SpanList spans={row.spans} mode="inline" />
                             </div>
+                            {canPartialRevert && row.status !== 'equal' && (row.revert_target || row.hunk_revert_target) && (
+                              <div className="shrink-0 flex items-center gap-1 pr-3 py-1 opacity-75 group-hover:opacity-100 transition">
+                                {row.hunk_revert_target && (
+                                  <button
+                                    onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
+                                    disabled={revertingKey !== null}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
+                                    title={`Revert entire change hunk to ${baseRef}`}
+                                  >
+                                    {revertingKey === hunkRevKey ? (
+                                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="w-2.5 h-2.5" />
+                                    )}
+                                    Hunk
+                                  </button>
+                                )}
+                                {row.revert_target && (
+                                  <button
+                                    onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
+                                    disabled={revertingKey !== null}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
+                                    title={`Revert this change to ${baseRef}`}
+                                  >
+                                    {revertingKey === rowRevKey ? (
+                                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="w-2.5 h-2.5" />
+                                    )}
+                                    Revert
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )
                       })
@@ -801,6 +936,115 @@ export function DiffViewer({
   )
 }
 
+function RichDocxTableDiff({
+  tableDiff,
+  mode,
+  baseLabel,
+  canRevert,
+  revertingKey,
+  onRevert,
+}: {
+  tableDiff: RichTableDiff
+  mode: 'inline' | 'left' | 'right'
+  baseLabel: string
+  canRevert: boolean
+  revertingKey: string | null
+  onRevert: (key: string, target: RevertTarget) => void
+}) {
+  const showRowAction = canRevert && mode !== 'left'
+
+  return (
+    <div className="dg-table-wrap">
+      <table className="dg-table">
+        <tbody>
+          {tableDiff.rows.map((row) => {
+            const Tag = row.is_header ? 'th' : 'td'
+            const rowKey = `docx-tbl-row-${tableDiff.compare_body_index}-${row.row_index}`
+            return (
+              <tr key={row.row_index} className="group/row">
+                {row.cells.map((cell) => {
+                  const cellKey = `docx-tbl-cell-${tableDiff.compare_body_index}-${row.row_index}-${cell.col_index}`
+                  let cellClass = ''
+                  let style: React.CSSProperties | undefined
+                  let htmlContent = cell.inline_html
+
+                  if (mode === 'left') {
+                    htmlContent = cell.left_html
+                    if (cell.status === 'add') cellClass = 'dg-cell-empty'
+                    else if (cell.status === 'del') cellClass = 'dg-cell-del'
+                    else if (cell.status === 'modified') cellClass = 'dg-cell-mod-del'
+                    else if (cell.old_bg) style = { background: cell.old_bg }
+                  } else if (mode === 'right') {
+                    htmlContent = cell.right_html
+                    if (cell.status === 'del') cellClass = 'dg-cell-empty'
+                    else if (cell.status === 'add') cellClass = 'dg-cell-add'
+                    else if (cell.status === 'modified') cellClass = 'dg-cell-mod-add'
+                    else if (cell.new_bg) style = { background: cell.new_bg }
+                  } else {
+                    htmlContent = cell.inline_html
+                    if (cell.status === 'add') cellClass = 'dg-cell-add'
+                    else if (cell.status === 'del') cellClass = 'dg-cell-del'
+                    else if (cell.status === 'modified') cellClass = 'dg-cell-mod'
+                    else if (cell.new_bg) style = { background: cell.new_bg }
+                  }
+
+                  const canRevertCell = Boolean(canRevert && mode !== 'left' && cell.revert_target)
+
+                  return (
+                    <Tag key={cell.col_index} className={`group/cell ${cellClass}`} style={style}>
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span dangerouslySetInnerHTML={{ __html: htmlContent }} />
+                        {canRevertCell && cell.revert_target && (
+                          <button
+                            onClick={() => onRevert(cellKey, cell.revert_target!)}
+                            disabled={revertingKey !== null}
+                            className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                            title={`Revert this table cell to "${cell.old_text || '(empty)'}" (${baseLabel})`}
+                          >
+                            {revertingKey === cellKey ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </Tag>
+                  )
+                })}
+                {showRowAction && (
+                  <Tag className="w-10 text-center bg-slate-50/70 dark:bg-slate-900/60">
+                    {row.revert_target && (
+                      <button
+                        onClick={() => onRevert(rowKey, row.revert_target!)}
+                        disabled={revertingKey !== null}
+                        className="inline-flex items-center justify-center p-1 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-40 transition"
+                        title={
+                          row.status === 'add'
+                            ? `Remove added row ${row.row_index + 1}`
+                            : row.status === 'del'
+                              ? `Restore deleted row ${row.row_index + 1} from ${baseLabel}`
+                              : `Revert entire row ${row.row_index + 1} to ${baseLabel}`
+                        }
+                      >
+                        {revertingKey === rowKey ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
+                  </Tag>
+                )}
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 function FormattedHtmlDiffPane({
   richHtml,
   loading,
@@ -808,6 +1052,9 @@ function FormattedHtmlDiffPane({
   onlyChanges,
   baseLabel,
   compareLabel,
+  canRevert,
+  revertingKey,
+  onRevert,
 }: {
   richHtml: RichHtmlDiffPayload | null
   loading: boolean
@@ -815,6 +1062,9 @@ function FormattedHtmlDiffPane({
   onlyChanges: boolean
   baseLabel: string
   compareLabel: string
+  canRevert: boolean
+  revertingKey: string | null
+  onRevert: (key: string, target: RevertTarget) => void
 }) {
   if (loading) {
     return (
@@ -834,18 +1084,68 @@ function FormattedHtmlDiffPane({
   }
 
   const blocks = richHtml.blocks.filter((b) => !(onlyChanges && b.status === 'equal'))
+  const hasChangedBlocks = richHtml.blocks.some((b) => b.status !== 'equal')
+
+  const revertBanner = canRevert && hasChangedBlocks && (
+    <div className="mb-3 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 shadow-sm">
+      <RotateCcw className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+      <span>
+        Click <strong className="text-slate-800 dark:text-slate-100">Revert</strong> on any changed paragraph, heading, image, table, row, or table cell to roll it back to{' '}
+        <code className="font-mono">{baseLabel}</code>.
+      </span>
+    </div>
+  )
 
   if (viewMode === 'inline') {
     return (
       <div className="p-6 bg-slate-100/70 dark:bg-slate-950 min-h-full">
-        <div className="max-w-4xl mx-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-8 dg-rich space-y-3">
-          {blocks.length === 0 ? (
-            <p className="text-center text-sm text-slate-400 py-8">No changes to display.</p>
-          ) : (
-            blocks.map((b) => (
-              <div key={b.index} dangerouslySetInnerHTML={{ __html: b.inline_html }} />
-            ))
-          )}
+        <div className="max-w-4xl mx-auto">
+          {revertBanner}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-8 dg-rich space-y-3">
+            {blocks.length === 0 ? (
+              <p className="text-center text-sm text-slate-400 py-8">No changes to display.</p>
+            ) : (
+              blocks.map((b) => {
+                const blockKey = `docx-blk-inl-${b.index}`
+                return (
+                  <div
+                    key={b.index}
+                    className={`group relative rounded-lg transition ${
+                      b.status !== 'equal' ? 'pr-24 hover:ring-1 hover:ring-slate-200 dark:hover:ring-slate-700' : ''
+                    }`}
+                  >
+                    {b.kind === 'table' && b.table_diff ? (
+                      <RichDocxTableDiff
+                        tableDiff={b.table_diff}
+                        mode="inline"
+                        baseLabel={baseLabel}
+                        canRevert={canRevert}
+                        revertingKey={revertingKey}
+                        onRevert={onRevert}
+                      />
+                    ) : (
+                      <div dangerouslySetInnerHTML={{ __html: b.inline_html }} />
+                    )}
+                    {canRevert && b.status !== 'equal' && b.revert_target && (
+                      <button
+                        onClick={() => onRevert(blockKey, b.revert_target!)}
+                        disabled={revertingKey !== null}
+                        className="absolute top-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm opacity-80 group-hover:opacity-100 disabled:opacity-40 transition"
+                        title={`Revert this ${b.kind} to ${baseLabel}`}
+                      >
+                        {revertingKey === blockKey ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3 h-3" />
+                        )}
+                        Revert {b.kind === 'table' ? 'table' : ''}
+                      </button>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
         </div>
       </div>
     )
@@ -853,44 +1153,91 @@ function FormattedHtmlDiffPane({
 
   return (
     <div className="bg-slate-100/70 dark:bg-slate-950 min-h-full p-5">
-      <div className="max-w-7xl mx-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-        <div className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold">
-          <div className="px-5 py-2.5 border-r border-slate-200 dark:border-slate-800 text-rose-800 dark:text-rose-300">
-            Base ({baseLabel}) — Formatted
+      <div className="max-w-7xl mx-auto">
+        {revertBanner}
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+          <div className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold">
+            <div className="px-5 py-2.5 border-r border-slate-200 dark:border-slate-800 text-rose-800 dark:text-rose-300">
+              Base ({baseLabel}) — Formatted
+            </div>
+            <div className="px-5 py-2.5 text-emerald-800 dark:text-emerald-300">
+              Compare ({compareLabel}) — Formatted
+            </div>
           </div>
-          <div className="px-5 py-2.5 text-emerald-800 dark:text-emerald-300">
-            Compare ({compareLabel}) — Formatted
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 dg-rich">
+            {blocks.length === 0 ? (
+              <p className="text-center text-sm text-slate-400 py-10">No changes to display.</p>
+            ) : (
+              blocks.map((b) => {
+                const blockKey = `docx-blk-sbs-${b.index}`
+                return (
+                  <div key={b.index} className="group grid grid-cols-2">
+                    <div
+                      className={`px-6 py-3 border-r border-slate-200 dark:border-slate-800 ${
+                        b.status === 'del'
+                          ? 'bg-rose-50/50 dark:bg-rose-950/25'
+                          : b.status === 'add'
+                            ? 'bg-slate-50/70 dark:bg-slate-950/50'
+                            : ''
+                      }`}
+                    >
+                      {b.kind === 'table' && b.table_diff ? (
+                        <RichDocxTableDiff
+                          tableDiff={b.table_diff}
+                          mode="left"
+                          baseLabel={baseLabel}
+                          canRevert={false}
+                          revertingKey={revertingKey}
+                          onRevert={onRevert}
+                        />
+                      ) : (
+                        <div dangerouslySetInnerHTML={{ __html: b.left_html }} />
+                      )}
+                    </div>
+                    <div
+                      className={`relative px-6 py-3 ${
+                        b.status !== 'equal' && canRevert ? 'pr-24' : ''
+                      } ${
+                        b.status === 'add'
+                          ? 'bg-emerald-50/50 dark:bg-emerald-950/25'
+                          : b.status === 'del'
+                            ? 'bg-slate-50/70 dark:bg-slate-950/50'
+                            : ''
+                      }`}
+                    >
+                      {b.kind === 'table' && b.table_diff ? (
+                        <RichDocxTableDiff
+                          tableDiff={b.table_diff}
+                          mode="right"
+                          baseLabel={baseLabel}
+                          canRevert={canRevert}
+                          revertingKey={revertingKey}
+                          onRevert={onRevert}
+                        />
+                      ) : (
+                        <div dangerouslySetInnerHTML={{ __html: b.right_html }} />
+                      )}
+                      {canRevert && b.status !== 'equal' && b.revert_target && (
+                        <button
+                          onClick={() => onRevert(blockKey, b.revert_target!)}
+                          disabled={revertingKey !== null}
+                          className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm opacity-80 group-hover:opacity-100 disabled:opacity-40 transition"
+                          title={`Revert this ${b.kind} to ${baseLabel}`}
+                        >
+                          {revertingKey === blockKey ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3 h-3" />
+                          )}
+                          Revert
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            )}
           </div>
-        </div>
-        <div className="divide-y divide-slate-100 dark:divide-slate-800 dg-rich">
-          {blocks.length === 0 ? (
-            <p className="text-center text-sm text-slate-400 py-10">No changes to display.</p>
-          ) : (
-            blocks.map((b) => (
-              <div key={b.index} className="grid grid-cols-2">
-                <div
-                  className={`px-6 py-3 border-r border-slate-200 dark:border-slate-800 ${
-                    b.status === 'del'
-                      ? 'bg-rose-50/50 dark:bg-rose-950/25'
-                      : b.status === 'add'
-                        ? 'bg-slate-50/70 dark:bg-slate-950/50'
-                        : ''
-                  }`}
-                  dangerouslySetInnerHTML={{ __html: b.left_html }}
-                />
-                <div
-                  className={`px-6 py-3 ${
-                    b.status === 'add'
-                      ? 'bg-emerald-50/50 dark:bg-emerald-950/25'
-                      : b.status === 'del'
-                        ? 'bg-slate-50/70 dark:bg-slate-950/50'
-                        : ''
-                  }`}
-                  dangerouslySetInnerHTML={{ __html: b.right_html }}
-                />
-              </div>
-            ))
-          )}
         </div>
       </div>
     </div>
@@ -904,6 +1251,9 @@ function SpreadsheetDiffView({
   searchQuery,
   baseLabel,
   compareLabel,
+  canRevert,
+  revertingKey,
+  onRevert,
 }: {
   sheet: SheetDiff
   viewMode: 'side-by-side' | 'inline'
@@ -911,6 +1261,9 @@ function SpreadsheetDiffView({
   searchQuery: string
   baseLabel: string
   compareLabel: string
+  canRevert: boolean
+  revertingKey: string | null
+  onRevert: (key: string, target: RevertTarget) => void
 }) {
   const [syncZoom, setSyncZoom] = useState(true)
   const [baseZoom, setBaseZoom] = useState(100)
@@ -1024,6 +1377,12 @@ function SpreadsheetDiffView({
         <span>• {sheet.stats.modified_cells} modified</span>
         <span className="text-emerald-600 dark:text-emerald-400">+{sheet.stats.added_cells} added</span>
         <span className="text-rose-600 dark:text-rose-400">-{sheet.stats.removed_cells} cleared</span>
+        {canRevert && sheet.status !== 'equal' && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium">
+            <RotateCcw className="w-3 h-3" />
+            Click ↩ on any changed cell or row to revert to {baseLabel}
+          </span>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -1121,65 +1480,116 @@ function SpreadsheetDiffView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {rows.map((row) => (
-                <tr
-                  key={row.row_number}
-                  className={
-                    row.row_number === 1
-                      ? 'bg-slate-50/80 dark:bg-slate-800/50 font-semibold'
-                      : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
-                  }
-                >
-                  <td
-                    style={compareCellStyle}
-                    className="text-center font-mono text-slate-400 bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800"
+              {rows.map((row) => {
+                const rowRevKey = `sheet-inl-row-${sheet.name}-${row.row_number}`
+                return (
+                  <tr
+                    key={row.row_number}
+                    className={
+                      row.row_number === 1
+                        ? 'bg-slate-50/80 dark:bg-slate-800/50 font-semibold'
+                        : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
+                    }
                   >
-                    {row.row_number}
-                  </td>
-                  {row.cells.map((cell) => {
-                    const cellBg =
-                      cell.status === 'modified'
-                        ? 'bg-amber-50 dark:bg-amber-950/30'
-                        : cell.status === 'add'
-                          ? 'bg-emerald-50 dark:bg-emerald-950/30'
-                          : cell.status === 'del'
-                            ? 'bg-rose-50 dark:bg-rose-950/30'
-                            : ''
-                    return (
-                      <td
-                        key={cell.col}
-                        style={compareCellStyle}
-                        className={`border-r border-slate-200 dark:border-slate-800 last:border-r-0 align-top whitespace-nowrap ${cellBg}`}
-                      >
-                        {cell.status === 'equal' && (
-                          <span className="text-slate-700 dark:text-slate-300">{cell.new_value}</span>
+                    <td
+                      style={compareCellStyle}
+                      className="text-center font-mono text-slate-400 bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap"
+                    >
+                      <div className="inline-flex items-center gap-1">
+                        <span>{row.row_number}</span>
+                        {canRevert && row.status !== 'equal' && (
+                          <button
+                            onClick={() =>
+                              onRevert(rowRevKey, {
+                                kind: 'sheet_row',
+                                sheet: sheet.name,
+                                row: row.row_number,
+                              })
+                            }
+                            disabled={revertingKey !== null}
+                            className="p-0.5 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-40 transition"
+                            title={`Revert entire row ${row.row_number} in "${sheet.name}" to ${baseLabel}`}
+                          >
+                            {revertingKey === rowRevKey ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                          </button>
                         )}
-                        {cell.status === 'add' && (
-                          <span className="text-emerald-800 dark:text-emerald-200 font-medium bg-emerald-100 dark:bg-emerald-900/70 px-1 py-0.5 rounded">
-                            + {cell.new_value}
-                          </span>
-                        )}
-                        {cell.status === 'del' && (
-                          <span className="text-rose-800 dark:text-rose-200 line-through bg-rose-100 dark:bg-rose-900/70 px-1 py-0.5 rounded">
-                            {cell.old_value}
-                          </span>
-                        )}
-                        {cell.status === 'modified' && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-rose-800 dark:text-rose-200 line-through bg-rose-100 dark:bg-rose-900/70 px-1 py-0.5 rounded">
-                              {cell.old_value}
-                            </span>
-                            <span className="text-slate-400">→</span>
-                            <span className="text-emerald-900 dark:text-emerald-200 font-semibold bg-emerald-100 dark:bg-emerald-900/70 px-1 py-0.5 rounded">
-                              {cell.new_value}
-                            </span>
+                      </div>
+                    </td>
+                    {row.cells.map((cell) => {
+                      const cellBg =
+                        cell.status === 'modified'
+                          ? 'bg-amber-50 dark:bg-amber-950/30'
+                          : cell.status === 'add'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/30'
+                            : cell.status === 'del'
+                              ? 'bg-rose-50 dark:bg-rose-950/30'
+                              : ''
+                      const cellRevKey = `sheet-inl-cell-${sheet.name}-${row.row_number}-${cell.col}`
+                      return (
+                        <td
+                          key={cell.col}
+                          style={compareCellStyle}
+                          className={`group/cell border-r border-slate-200 dark:border-slate-800 last:border-r-0 align-top whitespace-nowrap ${cellBg}`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div>
+                              {cell.status === 'equal' && (
+                                <span className="text-slate-700 dark:text-slate-300">{cell.new_value}</span>
+                              )}
+                              {cell.status === 'add' && (
+                                <span className="text-emerald-800 dark:text-emerald-200 font-medium bg-emerald-100 dark:bg-emerald-900/70 px-1 py-0.5 rounded">
+                                  + {cell.new_value}
+                                </span>
+                              )}
+                              {cell.status === 'del' && (
+                                <span className="text-rose-800 dark:text-rose-200 line-through bg-rose-100 dark:bg-rose-900/70 px-1 py-0.5 rounded">
+                                  {cell.old_value}
+                                </span>
+                              )}
+                              {cell.status === 'modified' && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-rose-800 dark:text-rose-200 line-through bg-rose-100 dark:bg-rose-900/70 px-1 py-0.5 rounded">
+                                    {cell.old_value}
+                                  </span>
+                                  <span className="text-slate-400">→</span>
+                                  <span className="text-emerald-900 dark:text-emerald-200 font-semibold bg-emerald-100 dark:bg-emerald-900/70 px-1 py-0.5 rounded">
+                                    {cell.new_value}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                            {canRevert && cell.status !== 'equal' && (
+                              <button
+                                onClick={() =>
+                                  onRevert(cellRevKey, {
+                                    kind: 'sheet_cell',
+                                    sheet: sheet.name,
+                                    row: row.row_number,
+                                    col: cell.col,
+                                  })
+                                }
+                                disabled={revertingKey !== null}
+                                className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                                title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
+                              >
+                                {revertingKey === cellRevKey ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="w-3 h-3" />
+                                )}
+                              </button>
+                            )}
                           </div>
-                        )}
-                      </td>
-                    )
-                  })}
-                </tr>
-              ))}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
@@ -1342,34 +1752,91 @@ function SpreadsheetDiffView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {rows.map((row) => (
-                  <tr
-                    key={row.row_number}
-                    className={row.row_number === 1 ? 'bg-slate-50 dark:bg-slate-800/50 font-semibold' : ''}
-                  >
-                    <td
-                      style={compareCellStyle}
-                      className="text-center font-mono text-slate-400 bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800"
+                {rows.map((row) => {
+                  const rowRevKey = `sheet-sbs-row-${sheet.name}-${row.row_number}`
+                  return (
+                    <tr
+                      key={row.row_number}
+                      className={row.row_number === 1 ? 'bg-slate-50 dark:bg-slate-800/50 font-semibold' : ''}
                     >
-                      {row.row_number}
-                    </td>
-                    {row.cells.map((cell) => (
                       <td
-                        key={cell.col}
                         style={compareCellStyle}
-                        className={`border-r border-slate-200 dark:border-slate-800 last:border-r-0 whitespace-nowrap ${
-                          cell.status === 'add' || cell.status === 'modified'
-                            ? 'bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-950 dark:text-emerald-200 font-medium'
-                            : cell.status === 'del'
-                              ? 'bg-slate-50 dark:bg-slate-950/50 text-slate-300 dark:text-slate-700'
-                              : 'text-slate-700 dark:text-slate-300'
-                        }`}
+                        className="text-center font-mono text-slate-400 bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap"
                       >
-                        {cell.new_value}
+                        <div className="inline-flex items-center gap-1">
+                          <span>{row.row_number}</span>
+                          {canRevert && row.status !== 'equal' && (
+                            <button
+                              onClick={() =>
+                                onRevert(rowRevKey, {
+                                  kind: 'sheet_row',
+                                  sheet: sheet.name,
+                                  row: row.row_number,
+                                })
+                              }
+                              disabled={revertingKey !== null}
+                              className="p-0.5 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-40 transition"
+                              title={`Revert entire row ${row.row_number} in "${sheet.name}" to ${baseLabel}`}
+                            >
+                              {revertingKey === rowRevKey ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </td>
-                    ))}
-                  </tr>
-                ))}
+                      {row.cells.map((cell) => {
+                        const cellRevKey = `sheet-sbs-cell-${sheet.name}-${row.row_number}-${cell.col}`
+                        return (
+                          <td
+                            key={cell.col}
+                            style={compareCellStyle}
+                            className={`group/cell border-r border-slate-200 dark:border-slate-800 last:border-r-0 whitespace-nowrap ${
+                              cell.status === 'add' || cell.status === 'modified'
+                                ? 'bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-950 dark:text-emerald-200 font-medium'
+                                : cell.status === 'del'
+                                  ? 'bg-rose-50/70 dark:bg-rose-950/30 text-slate-400 dark:text-slate-500'
+                                  : 'text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span>
+                                {cell.status === 'del' ? (
+                                  <span className="italic text-[11px] opacity-70">(cleared)</span>
+                                ) : (
+                                  cell.new_value
+                                )}
+                              </span>
+                              {canRevert && cell.status !== 'equal' && (
+                                <button
+                                  onClick={() =>
+                                    onRevert(cellRevKey, {
+                                      kind: 'sheet_cell',
+                                      sheet: sheet.name,
+                                      row: row.row_number,
+                                      col: cell.col,
+                                    })
+                                  }
+                                  disabled={revertingKey !== null}
+                                  className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                                  title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
+                                >
+                                  {revertingKey === cellRevKey ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <RotateCcw className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )
+                      })}
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
