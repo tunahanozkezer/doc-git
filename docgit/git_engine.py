@@ -869,7 +869,7 @@ class DocGitRepo:
         if remote not in remotes:
             raise GitError(f"Remote '{remote}' is not configured.")
         target_branch = branch or self.get_current_branch()
-        proc = self._run_git(["pull", remote, target_branch])
+        proc = self._run_git(["pull", "--no-rebase", remote, target_branch])
         output = (
             proc.stdout.decode("utf-8", errors="replace")
             + proc.stderr.decode("utf-8", errors="replace")
