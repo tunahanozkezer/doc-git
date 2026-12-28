@@ -64,7 +64,7 @@
 
 **Windows (PowerShell):**
 ```powershell
-git clone <your-repo-url> doc-git
+git clone https://github.com/tunahanozkezer/doc-git.git
 cd doc-git
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
@@ -72,7 +72,7 @@ python -m venv .venv
 
 **macOS / Linux:**
 ```bash
-git clone <your-repo-url> doc-git
+git clone https://github.com/tunahanozkezer/doc-git.git
 cd doc-git
 python3 -m venv .venv
 source .venv/bin/activate
