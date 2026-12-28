@@ -397,7 +397,7 @@ def ui(
     )
     if open_browser:
         webbrowser.open(url)
-    fastapi_app = create_app(repo_path=repo_path)
+    fastapi_app = create_app(repo_path=repo_path, enable_visual_prewarm=True)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
 
 

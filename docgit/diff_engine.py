@@ -17,25 +17,31 @@ def _tokenize(text: str) -> list[str]:
     return TOKEN_RE.findall(text)
 
 
-def compute_word_spans(old_text: str, new_text: str) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
+def compute_word_spans(
+    old_text: str,
+    new_text: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Compute word-level spans for left pane, right pane, and merged inline view."""
     old_tokens = _tokenize(old_text)
     new_tokens = _tokenize(new_text)
     sm = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
 
-    left_spans: list[dict[str, str]] = []
-    right_spans: list[dict[str, str]] = []
-    merged_spans: list[dict[str, str]] = []
+    left_spans: list[dict[str, Any]] = []
+    right_spans: list[dict[str, Any]] = []
+    merged_spans: list[dict[str, Any]] = []
 
-    def push(spans: list[dict[str, str]], kind: str, text: str):
+    def push(spans: list[dict[str, Any]], kind: str, text: str, op_index: int | None = None):
         if not text:
             return
-        if spans and spans[-1]["kind"] == kind:
+        if kind == "equal" and spans and spans[-1]["kind"] == "equal":
             spans[-1]["text"] += text
         else:
-            spans.append({"kind": kind, "text": text})
+            item: dict[str, Any] = {"kind": kind, "text": text}
+            if op_index is not None:
+                item["op_index"] = op_index
+            spans.append(item)
 
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    for op_idx, (tag, i1, i2, j1, j2) in enumerate(sm.get_opcodes()):
         old_chunk = "".join(old_tokens[i1:i2])
         new_chunk = "".join(new_tokens[j1:j2])
         if tag == "equal":
@@ -43,16 +49,16 @@ def compute_word_spans(old_text: str, new_text: str) -> tuple[list[dict[str, str
             push(right_spans, "equal", new_chunk)
             push(merged_spans, "equal", old_chunk)
         elif tag == "delete":
-            push(left_spans, "del", old_chunk)
-            push(merged_spans, "del", old_chunk)
+            push(left_spans, "del", old_chunk, op_idx)
+            push(merged_spans, "del", old_chunk, op_idx)
         elif tag == "insert":
-            push(right_spans, "add", new_chunk)
-            push(merged_spans, "add", new_chunk)
+            push(right_spans, "add", new_chunk, op_idx)
+            push(merged_spans, "add", new_chunk, op_idx)
         elif tag == "replace":
-            push(left_spans, "del", old_chunk)
-            push(right_spans, "add", new_chunk)
-            push(merged_spans, "del", old_chunk)
-            push(merged_spans, "add", new_chunk)
+            push(left_spans, "del", old_chunk, op_idx)
+            push(right_spans, "add", new_chunk, op_idx)
+            push(merged_spans, "del", old_chunk, op_idx)
+            push(merged_spans, "add", new_chunk, op_idx)
 
     return left_spans, right_spans, merged_spans
 
@@ -90,6 +96,7 @@ def _build_row_revert_target(
     extension: str,
     base_doc: ExtractedDocument | None,
     compare_doc: ExtractedDocument | None,
+    insert_before_o_idx: int | None = None,
 ) -> dict[str, Any] | None:
     if status == "equal":
         return None
@@ -100,6 +107,7 @@ def _build_row_revert_target(
             "left_line": (o_idx + 1) if o_idx is not None else None,
             "right_line": (n_idx + 1) if n_idx is not None else None,
             "insert_before_right_line": (insert_before_n_idx + 1) if insert_before_n_idx is not None else None,
+            "insert_before_left_line": (insert_before_o_idx + 1) if insert_before_o_idx is not None else None,
         }
 
     b_targets = base_doc.line_targets if base_doc else None
@@ -126,10 +134,17 @@ def _build_row_revert_target(
                 }
         elif status == "add" and c_meta:
             if c_meta.get("kind") == "docx_block":
+                insert_before_base_body_idx: int | None = None
+                if b_targets and insert_before_o_idx is not None:
+                    for k in range(insert_before_o_idx, len(b_targets)):
+                        if b_targets[k] and "body_index" in b_targets[k]:
+                            insert_before_base_body_idx = b_targets[k]["body_index"]
+                            break
                 return {
                     "kind": "docx_block",
                     "action": "add",
                     "compare_body_index": c_meta["body_index"],
+                    "insert_before_base_body_index": insert_before_base_body_idx,
                     "block_kind": c_meta.get("block_kind", "paragraph"),
                 }
         elif status == "del" and b_meta:
@@ -300,7 +315,7 @@ def diff_extracted_documents(
             )
             for pos, n_idx in enumerate(range(j1, j2)):
                 text = new_lines[n_idx]
-                rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc)
+                rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc, insert_before_o_idx=i1)
                 hunk = hunk_target if pos == 0 else None
                 side_by_side.append(
                     {
@@ -347,8 +362,24 @@ def diff_extracted_documents(
                 if o_idx is not None and n_idx is not None:
                     o_text = old_lines[o_idx]
                     n_text = new_lines[n_idx]
-                    left_spans, right_spans, merged_spans = compute_word_spans(o_text, n_text)
                     rev = _build_row_revert_target("modified", o_idx, n_idx, n_idx, category, extension, base_doc, compare_doc)
+                    # For .docx headings/list items, strip matching synthetic "# " / "- " prefix before
+                    # computing word op_indices so they align 1-to-1 with raw Word paragraph text!
+                    docx_prefix = ""
+                    if rev and rev.get("kind") == "docx_block" and rev.get("action") == "modified":
+                        m_o = re.match(r"^(#{1,6} |- )", o_text)
+                        m_n = re.match(r"^(#{1,6} |- )", n_text)
+                        if m_o and m_n and m_o.group(1) == m_n.group(1):
+                            docx_prefix = m_o.group(1)
+                    if docx_prefix:
+                        p_len = len(docx_prefix)
+                        ls, rs, ms = compute_word_spans(o_text[p_len:], n_text[p_len:])
+                        prefix_sp = {"kind": "equal", "text": docx_prefix}
+                        left_spans = [prefix_sp] + ls
+                        right_spans = [prefix_sp] + rs
+                        merged_spans = [prefix_sp] + ms
+                    else:
+                        left_spans, right_spans, merged_spans = compute_word_spans(o_text, n_text)
                     side_by_side.append(
                         {
                             "index": len(side_by_side),
@@ -409,7 +440,7 @@ def diff_extracted_documents(
                     deletions += 1
                 elif n_idx is not None:
                     n_text = new_lines[n_idx]
-                    rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc)
+                    rev = _build_row_revert_target("add", None, n_idx, n_idx, category, extension, base_doc, compare_doc, insert_before_o_idx=i2)
                     side_by_side.append(
                         {
                             "index": len(side_by_side),

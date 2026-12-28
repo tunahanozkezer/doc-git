@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import platform
+import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,21 +19,115 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from docgit import __version__
-from docgit.demo import create_demo_workspace
 from docgit.diff_engine import diff_raw_bytes
 from docgit.extractors import SUPPORTED_EXTENSIONS, extract_document
 from docgit.git_engine import DocGitRepo, GitError, is_temp_lock_file
-from docgit.partial_revert import PartialRevertError, revert_document_change
+from docgit.partial_revert import (
+    PartialRevertError,
+    documents_semantically_equal,
+    revert_document_change,
+    stage_document_change,
+    unstage_document_change,
+)
 from docgit.projects import ProjectRegistry
 from docgit.rich_html import compute_rich_html_diff
 from docgit.visual_renderer import (
+    VisualPrewarmer,
     compute_visual_diff,
     detect_visual_engines,
     get_cached_visual_image,
+    trim_render_memory,
 )
 
 
-STATIC_DIR = Path(__file__).parent / "static"
+def _resolve_static_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "docgit" / "static"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
+
+
+def _has_native_folder_picker() -> bool:
+    system = platform.system()
+    if system in ("Windows", "Darwin"):
+        return True
+    if system == "Linux":
+        return bool(shutil.which("zenity") or shutil.which("kdialog"))
+    return False
+
+
+def _pick_folder_native(initial_dir: str | None = None) -> str | None:
+    """Open a lightweight native OS folder picker without loading tkinter."""
+    system = platform.system()
+    resolved_init: Path | None = None
+    if initial_dir:
+        p = Path(initial_dir).expanduser()
+        if p.exists() and p.is_dir():
+            resolved_init = p.resolve()
+
+    if system == "Windows":
+        init_escaped = str(resolved_init).replace("'", "''") if resolved_init else ""
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$dlg.Description = 'Select a DocGit project folder'; "
+            "$dlg.ShowNewFolderButton = $true; "
+            + (f"$dlg.SelectedPath = '{init_escaped}'; " if init_escaped else "")
+            + "$top = New-Object System.Windows.Forms.Form; "
+            "$top.TopMost = $true; $top.StartPosition = 'CenterScreen'; "
+            "if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Write-Output $dlg.SelectedPath }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return None
+        chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+        return chosen or None
+
+    if system == "Darwin":
+        if resolved_init:
+            escaped = str(resolved_init).replace("\\", "\\\\").replace('"', '\\"')
+            osa = f'POSIX path of (choose folder with prompt "Select a DocGit project folder" default location (POSIX file "{escaped}"))'
+        else:
+            osa = 'POSIX path of (choose folder with prompt "Select a DocGit project folder")'
+        proc = subprocess.run(["osascript", "-e", osa], capture_output=True, timeout=180)
+        if proc.returncode != 0:
+            return None
+        chosen = proc.stdout.decode("utf-8", errors="replace").strip().rstrip("/")
+        return chosen or None
+
+    if system == "Linux":
+        zenity = shutil.which("zenity")
+        if zenity:
+            cmd = [zenity, "--file-selection", "--directory", "--title=Select a DocGit project folder"]
+            if resolved_init:
+                cmd.append(f"--filename={resolved_init}/")
+            proc = subprocess.run(cmd, capture_output=True, timeout=180)
+            if proc.returncode != 0:
+                return None
+            chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+            return chosen or None
+        kdialog = shutil.which("kdialog")
+        if kdialog:
+            cmd = [kdialog, "--getexistingdirectory", str(resolved_init or Path.home()), "--title", "Select a DocGit project folder"]
+            proc = subprocess.run(cmd, capture_output=True, timeout=180)
+            if proc.returncode != 0:
+                return None
+            chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+            return chosen or None
+
+    return None
 
 
 class RepoPathRequest(BaseModel):
@@ -75,6 +172,11 @@ class RevertChangeRequest(BaseModel):
     target: dict[str, Any]
 
 
+class StageChangeRequest(BaseModel):
+    path: str
+    target: dict[str, Any]
+
+
 class DiscardRequest(BaseModel):
     path: str
 
@@ -86,6 +188,10 @@ class BranchRequest(BaseModel):
 
 class CheckoutRequest(BaseModel):
     name: str
+
+
+class CheckoutRefRequest(BaseModel):
+    target: str
 
 
 class RemoteRequest(BaseModel):
@@ -116,18 +222,39 @@ class GroupsRequest(BaseModel):
     groups: list[DocumentGroup]
 
 
+class PickFolderRequest(BaseModel):
+    initial_dir: str | None = None
+
+
 class RepoState:
-    def __init__(self, initial_path: Path, registry_file: Path | None = None):
+    def __init__(
+        self,
+        initial_path: Path,
+        registry_file: Path | None = None,
+        enable_visual_prewarm: bool = False,
+    ):
         self.repo = DocGitRepo(initial_path)
         self.registry = ProjectRegistry(registry_file=registry_file)
         if self.repo.is_git_repo:
             self.registry.register(self.repo.root)
+        self.active_sse_clients = 0
+        self.last_client_ts = time.monotonic()
+        self.prewarmer: VisualPrewarmer | None = VisualPrewarmer() if enable_visual_prewarm else None
 
 
-def create_app(repo_path: str | Path | None = None, registry_file: str | Path | None = None) -> FastAPI:
+def create_app(
+    repo_path: str | Path | None = None,
+    registry_file: str | Path | None = None,
+    on_shutdown_requested: Callable[[], None] | None = None,
+    enable_visual_prewarm: bool = False,
+) -> FastAPI:
     initial_path = Path(repo_path).resolve() if repo_path else Path.cwd().resolve()
     reg_path = Path(registry_file).resolve() if registry_file else None
-    state = RepoState(initial_path, registry_file=reg_path)
+    state = RepoState(
+        initial_path,
+        registry_file=reg_path,
+        enable_visual_prewarm=enable_visual_prewarm,
+    )
 
     app = FastAPI(title="DocGit API", version=__version__)
     app.add_middleware(
@@ -138,6 +265,15 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def disable_api_http_cache(request: Request, call_next: Callable[..., Any]) -> Response:
+        response = await call_next(request)
+        p = request.url.path
+        if p.startswith("/api/") and not p.startswith("/api/visual/image/") and p != "/api/events":
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     def require_git_repo() -> DocGitRepo:
         if not state.repo.is_git_repo:
             raise HTTPException(status_code=400, detail="Current folder is not a DocGit repository. Initialize or open a repository first.")
@@ -145,6 +281,7 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        state.last_client_ts = time.monotonic()
         return {
             "status": "ok",
             "version": __version__,
@@ -152,7 +289,26 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
             "is_git_repo": state.repo.is_git_repo,
             "supported_extensions": sorted(SUPPORTED_EXTENSIONS.keys()),
             "visual_engines": detect_visual_engines(),
+            "desktop_mode": on_shutdown_requested is not None,
+            "native_folder_picker": _has_native_folder_picker(),
         }
+
+    @app.post("/api/system/pick-folder")
+    def pick_folder(req: PickFolderRequest | None = None) -> dict[str, Any]:
+        if not _has_native_folder_picker():
+            raise HTTPException(status_code=400, detail="Native folder picker is not available on this system.")
+        chosen = _pick_folder_native(req.initial_dir if req else str(state.repo.root))
+        return {"path": chosen, "cancelled": chosen is None}
+
+    @app.post("/api/app/shutdown")
+    def request_app_shutdown() -> dict[str, Any]:
+        if state.prewarmer is not None:
+            state.prewarmer.stop()
+        if on_shutdown_requested is not None:
+            on_shutdown_requested()
+        return {"ok": True}
+
+    app.state.docgit_state = state
 
     @app.get("/api/events")
     async def stream_fs_events(request: Request) -> StreamingResponse:
@@ -180,18 +336,21 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         async def event_generator():
             stop_event = asyncio.Event()
             watched_root = state.repo.root
+            state.active_sse_clients += 1
+            state.last_client_ts = time.monotonic()
             yield f"data: {json.dumps({'type': 'connected', 'repo_path': str(watched_root), 'ts': time.time()})}\n\n"
 
             try:
                 async for changes in awatch(
                     watched_root,
                     watch_filter=_watch_filter,
-                    debounce=450,
-                    step=120,
-                    rust_timeout=5000,
+                    debounce=600,
+                    step=250,
+                    rust_timeout=15000,
                     yield_on_timeout=True,
                     stop_event=stop_event,
                 ):
+                    state.last_client_ts = time.monotonic()
                     if await request.is_disconnected():
                         break
                     if state.repo.root != watched_root:
@@ -218,6 +377,9 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
                         yield f"data: {json.dumps(payload)}\n\n"
             except asyncio.CancelledError:
                 pass
+            finally:
+                state.active_sse_clients = max(0, state.active_sse_clients - 1)
+                state.last_client_ts = time.monotonic()
 
         return StreamingResponse(
             event_generator(),
@@ -237,6 +399,8 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
             default_remote = status["remotes"][0]["name"]
             incoming = state.repo.get_incoming_changes(default_remote)
         status["incoming"] = incoming
+        if state.prewarmer is not None and status.get("is_git_repo"):
+            state.prewarmer.schedule(state.repo, status.get("changes") or [])
         return status
 
     @app.post("/api/repo/open")
@@ -283,10 +447,18 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
 
     @app.post("/api/repo/demo")
     def setup_demo(req: DemoRequest | None = None) -> dict[str, Any]:
+        # Lazy import so reportlab is only loaded when explicitly creating a demo workspace
+        from docgit.demo import create_demo_workspace
+
+        default_demo = (
+            (Path.home() / "Documents" / "DocGit-Demo")
+            if getattr(sys, "frozen", False)
+            else (Path.cwd() / "demo-workspace")
+        )
         target_dir = (
             Path(req.target_dir).expanduser().resolve()
             if req and req.target_dir
-            else (Path.cwd() / "demo-workspace").resolve()
+            else default_demo.resolve()
         )
         overwrite = req.overwrite if req else False
         try:
@@ -341,10 +513,15 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
     @app.get("/api/commits")
     def list_commits(
         file: str | None = Query(default=None),
-        limit: int = Query(default=50, ge=1, le=200),
+        limit: int = Query(default=80, ge=1, le=300),
+        all_branches: bool = Query(default=True),
     ) -> dict[str, Any]:
         repo = require_git_repo()
-        return {"commits": repo.get_log(file_path=file, limit=limit)}
+        return {
+            "commits": repo.get_log(file_path=file, limit=limit, all_branches=all_branches),
+            "head_hash": repo.get_head_hash(),
+            "is_detached": repo.is_detached_head(),
+        }
 
     @app.post("/api/stage")
     def stage_files(req: PathsRequest) -> dict[str, Any]:
@@ -404,6 +581,8 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
                 filename=safe_path,
                 target=req.target,
             )
+            if base_bytes is not None and documents_semantically_equal(base_bytes, new_bytes, safe_path):
+                new_bytes = base_bytes
             target_file = repo.root / safe_path
             target_file.write_bytes(new_bytes)
         except (PartialRevertError, GitError, ValueError, FileNotFoundError) as exc:
@@ -414,6 +593,64 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
                 "base": req.base,
                 "summary": summary,
                 "size_bytes": len(new_bytes),
+            },
+            "repo": get_repo_status(),
+        }
+
+    @app.post("/api/stage-change")
+    def stage_change(req: StageChangeRequest) -> dict[str, Any]:
+        repo = require_git_repo()
+        try:
+            safe_path = repo._safe_rel_path(req.path)
+            staged_bytes = repo.read_file_at_ref(safe_path, "STAGED")
+            working_bytes = repo.read_file_at_ref(safe_path, "WORKING")
+            new_index_bytes, summary = stage_document_change(
+                staged_bytes=staged_bytes,
+                working_bytes=working_bytes,
+                filename=safe_path,
+                target=req.target,
+            )
+            if working_bytes is not None and documents_semantically_equal(working_bytes, new_index_bytes, safe_path):
+                new_index_bytes = working_bytes
+            repo.stage_bytes(safe_path, new_index_bytes)
+        except (PartialRevertError, GitError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "staged": {
+                "path": safe_path,
+                "summary": summary,
+                "size_bytes": len(new_index_bytes),
+            },
+            "repo": get_repo_status(),
+        }
+
+    @app.post("/api/unstage-change")
+    def unstage_change(req: StageChangeRequest) -> dict[str, Any]:
+        repo = require_git_repo()
+        try:
+            safe_path = repo._safe_rel_path(req.path)
+            head_bytes = repo.read_file_at_ref(safe_path, "HEAD")
+            staged_bytes = repo.read_file_at_ref(safe_path, "STAGED")
+            new_index_bytes, summary = unstage_document_change(
+                head_bytes=head_bytes,
+                staged_bytes=staged_bytes,
+                filename=safe_path,
+                target=req.target,
+            )
+            if head_bytes is None and new_index_bytes == b"":
+                repo.remove_from_index(safe_path)
+            elif head_bytes is not None and documents_semantically_equal(head_bytes, new_index_bytes, safe_path):
+                new_index_bytes = head_bytes
+                repo.stage_bytes(safe_path, head_bytes)
+            else:
+                repo.stage_bytes(safe_path, new_index_bytes)
+        except (PartialRevertError, GitError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "unstaged": {
+                "path": safe_path,
+                "summary": summary,
+                "size_bytes": len(new_index_bytes),
             },
             "repo": get_repo_status(),
         }
@@ -489,7 +726,7 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         path: str = Query(...),
         base: str = Query(default="HEAD"),
         compare: str = Query(default="WORKING"),
-        dpi: int = Query(default=140, ge=72, le=220),
+        dpi: int = Query(default=120, ge=72, le=220),
     ) -> dict[str, Any]:
         repo = require_git_repo()
         try:
@@ -537,11 +774,14 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         if base_bytes is None and compare_bytes is None:
             raise HTTPException(status_code=404, detail=f"Document '{path}' not found in '{base}' or '{compare}'.")
 
-        return compute_rich_html_diff(
-            base_bytes=base_bytes,
-            compare_bytes=compare_bytes,
-            filename=path,
-        )
+        try:
+            return compute_rich_html_diff(
+                base_bytes=base_bytes,
+                compare_bytes=compare_bytes,
+                filename=path,
+            )
+        finally:
+            trim_render_memory()
 
     @app.get("/api/document")
     def inspect_document(
@@ -586,6 +826,15 @@ def create_app(repo_path: str | Path | None = None, registry_file: str | Path | 
         except (GitError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"branch": info, "repo": get_repo_status()}
+
+    @app.post("/api/checkout")
+    def checkout_commit_or_ref(req: CheckoutRefRequest) -> dict[str, Any]:
+        repo = require_git_repo()
+        try:
+            info = repo.checkout_ref(req.target)
+        except (GitError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"checkout": info, "repo": get_repo_status()}
 
     @app.get("/api/remotes")
     def list_remotes() -> dict[str, Any]:

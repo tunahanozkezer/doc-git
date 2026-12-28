@@ -5,6 +5,7 @@ import {
   ChevronDown,
   CloudDownload,
   CloudUpload,
+  Copy,
   FileDiff,
   Files,
   FolderGit2,
@@ -13,7 +14,10 @@ import {
   GitPullRequestArrow,
   History,
   Loader2,
+  Minus,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,6 +27,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { ConfirmModal, type ConfirmOptions } from './components/ConfirmModal'
 import { DiffViewer } from './components/DiffViewer'
 import { FileCategoryIcon, formatBytes, StatusPill } from './components/FileBadge'
 import { GroupsModal } from './components/GroupsModal'
@@ -30,7 +35,7 @@ import { HistoryView } from './components/HistoryView'
 import { ProjectSwitcher } from './components/ProjectSwitcher'
 import { RepoModal } from './components/RepoModal'
 import { SyncPanel } from './components/SyncPanel'
-import type { CommitInfo, DocumentGroup, ProjectInfo, RepoStatus, RevertTarget } from './types'
+import type { ChangeItem, CommitInfo, DocumentGroup, ProjectInfo, RepoStatus, RevertTarget } from './types'
 
 type SidebarTab = 'changes' | 'docs' | 'history' | 'sync'
 
@@ -70,10 +75,16 @@ export default function App() {
 
   // Selected document & diff refs
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
+  const [selectedChangeSection, setSelectedChangeSection] = useState<'unstaged' | 'staged' | null>(null)
   const [baseRef, setBaseRef] = useState<string>('HEAD')
   const [compareRef, setCompareRef] = useState<string>('WORKING')
   const [mainView, setMainView] = useState<'diff' | 'history' | 'sync'>('diff')
   const [historyFilterFile, setHistoryFilterFile] = useState<string | null>(null)
+  const [showAllBranches, setShowAllBranches] = useState<boolean>(true)
+  const showAllBranchesRef = useRef<boolean>(true)
+  showAllBranchesRef.current = showAllBranches
+  const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null)
+  const [checkingOutTarget, setCheckingOutTarget] = useState<string | null>(null)
   const [refreshToken, setRefreshToken] = useState<number>(0)
   const [liveConnected, setLiveConnected] = useState<boolean>(false)
 
@@ -85,8 +96,104 @@ export default function App() {
   // Group filter
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
 
+  // Split ratio (%) for Unstaged vs Staged sidebar panes (persisted in localStorage)
+  const [unstagedSplitPct, setUnstagedSplitPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('docgit-unstaged-split'))
+      if (Number.isFinite(saved) && saved >= 12 && saved <= 88) return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 50
+  })
+  const [isResizingSplit, setIsResizingSplit] = useState(false)
+  const changesSplitContainerRef = useRef<HTMLDivElement | null>(null)
+
+  const updateSplitFromClientY = useCallback((clientY: number) => {
+    const container = changesSplitContainerRef.current
+    if (!container) return
+    const rect = container.getBoundingClientRect()
+    const handleHeight = 10
+    const usable = rect.height - handleHeight
+    if (usable <= 0) return
+    const minPanePx = 44
+    const minPct = Math.min(45, Math.max(12, (minPanePx / usable) * 100))
+    const topPx = clientY - rect.top - handleHeight / 2
+    const rawPct = (topPx / usable) * 100
+    const clamped = Math.max(minPct, Math.min(100 - minPct, Math.round(rawPct * 10) / 10))
+    setUnstagedSplitPct(clamped)
+  }, [])
+
+  useEffect(() => {
+    if (!isResizingSplit) return
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
+    return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+    }
+  }, [isResizingSplit])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('docgit-unstaged-split', String(unstagedSplitPct))
+    } catch {
+      // ignore storage errors
+    }
+  }, [unstagedSplitPct])
+
+  // Horizontal width & collapsed state for the left sidebar menu (persisted in localStorage)
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('docgit-sidebar-width'))
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 640) return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 320
+  })
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('docgit-sidebar-collapsed') === 'true'
+    } catch {
+      return false
+    }
+  })
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false)
+
+  useEffect(() => {
+    if (!isResizingSidebar) return
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+    }
+  }, [isResizingSidebar])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('docgit-sidebar-width', String(sidebarWidth))
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarWidth])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('docgit-sidebar-collapsed', sidebarCollapsed ? 'true' : 'false')
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed])
+
   // Commit box
   const [commitMsg, setCommitMsg] = useState('')
+  const [commitDesc, setCommitDesc] = useState('')
   const [amendMode, setAmendMode] = useState(false)
   const [committing, setCommitting] = useState(false)
 
@@ -103,6 +210,31 @@ export default function App() {
   const [syncLog, setSyncLog] = useState<string[]>([])
   const [dragOver, setDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  // In-app native-feeling confirm dialog & file context menu
+  const [confirmState, setConfirmState] = useState<{
+    options: ConfirmOptions
+    resolve: (ok: boolean) => void
+  } | null>(null)
+  const [fileCtxMenu, setFileCtxMenu] = useState<{
+    x: number
+    y: number
+    change: ChangeItem
+    section: 'unstaged' | 'staged'
+  } | null>(null)
+
+  const askConfirm = useCallback((options: ConfirmOptions): Promise<boolean> => {
+    return new Promise((resolve) => {
+      setConfirmState({ options, resolve })
+    })
+  }, [])
+
+  const resolveConfirm = useCallback((ok: boolean) => {
+    setConfirmState((prev) => {
+      if (prev) prev.resolve(ok)
+      return null
+    })
+  }, [])
 
   // Toasts
   const [toasts, setToasts] = useState<Toast[]>([])
@@ -130,24 +262,40 @@ export default function App() {
         setRepo(status)
         setProjects(projRes.projects)
         if (status.is_git_repo) {
-          const hist = await api.getCommits(undefined, 60)
+          const hist = await api.getCommits(undefined, 100, showAllBranchesRef.current)
           setCommits(hist.commits)
 
           if (selectFirstIfEmpty) {
             const visibleChanges = status.changes.filter((c) => !c.is_meta)
-            if (visibleChanges.length > 0) {
-              const first = visibleChanges[0]
-              setSelectedFile(first.path)
-              setBaseRef(first.status === 'untracked' || !status.has_commits ? 'EMPTY' : 'HEAD')
+            const firstUnstaged = visibleChanges.find((c) => c.unstaged)
+            const firstStaged = visibleChanges.find((c) => c.staged)
+            if (firstUnstaged) {
+              setSelectedFile(firstUnstaged.path)
+              setSelectedChangeSection('unstaged')
+              setBaseRef(
+                firstUnstaged.staged
+                  ? 'STAGED'
+                  : firstUnstaged.unstaged_status === 'untracked' || !status.has_commits
+                    ? 'EMPTY'
+                    : 'HEAD'
+              )
               setCompareRef('WORKING')
+              setMainView('diff')
+            } else if (firstStaged) {
+              setSelectedFile(firstStaged.path)
+              setSelectedChangeSection('staged')
+              setBaseRef(firstStaged.staged_status === 'added' || !status.has_commits ? 'EMPTY' : 'HEAD')
+              setCompareRef('STAGED')
               setMainView('diff')
             } else if (status.files.length > 0) {
               setSelectedFile(status.files[0].path)
+              setSelectedChangeSection(null)
               setBaseRef(hist.commits[1]?.hash ?? 'EMPTY')
               setCompareRef(hist.commits[0]?.hash ?? 'WORKING')
               setMainView('diff')
             } else {
               setSelectedFile(null)
+              setSelectedChangeSection(null)
             }
           }
         } else {
@@ -163,9 +311,101 @@ export default function App() {
     [notify]
   )
 
+  const handleToggleAllBranches = useCallback(
+    async (all: boolean) => {
+      setShowAllBranches(all)
+      showAllBranchesRef.current = all
+      if (!repo?.is_git_repo) return
+      try {
+        const hist = await api.getCommits(undefined, 100, all)
+        setCommits(hist.commits)
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [repo?.is_git_repo, notify]
+  )
+
   useEffect(() => {
     loadRepo(true)
   }, [loadRepo])
+
+  // Native desktop GUI hardening: suppress browser right-click menu, browser shortcuts, and accidental drop-navigation
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false
+      const tag = target.tagName
+      return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable
+    }
+
+    const onContextMenu = (e: MouseEvent) => {
+      // Allow standard Cut/Copy/Paste only inside text inputs and textareas
+      if (isEditable(e.target)) return
+      e.preventDefault()
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctrl = e.ctrlKey || e.metaKey
+      const key = e.key.toLowerCase()
+      // Block browser DevTools, print, save webpage, view source, focus address bar, browser back/forward
+      if (
+        e.key === 'F12' ||
+        e.key === 'F6' ||
+        (ctrl && e.shiftKey && (key === 'i' || key === 'j' || key === 'c')) ||
+        (ctrl && (key === 'u' || key === 'p' || key === 's' || key === 'l')) ||
+        (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
+      // Convert F5 / Ctrl+R into a smooth in-app refresh instead of a browser page reload flash
+      if (e.key === 'F5' || (ctrl && key === 'r')) {
+        e.preventDefault()
+        loadRepo(false)
+        setRefreshToken((t) => t + 1)
+      }
+    }
+
+    const preventNavDrop = (e: DragEvent) => {
+      e.preventDefault()
+    }
+
+    window.addEventListener('contextmenu', onContextMenu)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('dragover', preventNavDrop)
+    window.addEventListener('drop', preventNavDrop)
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('dragover', preventNavDrop)
+      window.removeEventListener('drop', preventNavDrop)
+    }
+  }, [loadRepo])
+
+  // Keep native window title synced with active project name
+  useEffect(() => {
+    const activeName =
+      projects.find((p) => p.active)?.name || repo?.name
+    document.title = activeName ? `DocGit — ${activeName}` : 'DocGit'
+  }, [projects, repo?.name])
+
+  // Close sidebar file context menu on outside click or Escape
+  useEffect(() => {
+    if (!fileCtxMenu) return
+    const close = () => setFileCtxMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFileCtxMenu(null)
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [fileCtxMenu])
 
   // Real-time local file watcher (SSE) + window focus backup
   useEffect(() => {
@@ -243,9 +483,16 @@ export default function App() {
 
     connect()
 
+    let lastFocusRefresh = 0
     const onWindowFocus = () => {
+      const now = Date.now()
+      // Avoid redundant git/diff churn on frequent Alt-Tab switches when live SSE is active
+      if (now - lastFocusRefresh < 6000) return
+      lastFocusRefresh = now
       loadRepo(false)
-      setRefreshToken((t) => t + 1)
+      if (!es || es.readyState !== EventSource.OPEN) {
+        setRefreshToken((t) => t + 1)
+      }
     }
     window.addEventListener('focus', onWindowFocus)
 
@@ -279,6 +526,26 @@ export default function App() {
     return visibleChanges.filter((c) => activeGroup.files.includes(c.path))
   }, [visibleChanges, activeGroup])
 
+  const unstagedChanges = useMemo(
+    () => filteredChanges.filter((c) => c.unstaged),
+    [filteredChanges]
+  )
+
+  const stagedChanges = useMemo(
+    () => filteredChanges.filter((c) => c.staged),
+    [filteredChanges]
+  )
+
+  const totalStagedCount = useMemo(
+    () => visibleChanges.filter((c) => c.staged).length,
+    [visibleChanges]
+  )
+
+  const totalUnstagedCount = useMemo(
+    () => visibleChanges.filter((c) => c.unstaged).length,
+    [visibleChanges]
+  )
+
   const remoteRefs = useMemo(
     () => (repo?.branches ?? []).filter((b) => b.is_remote).map((b) => b.name),
     [repo]
@@ -295,10 +562,27 @@ export default function App() {
     return commits.filter((c) => c.files.some((f) => f.path === historyFilterFile))
   }, [commits, historyFilterFile])
 
-  const openDiffForChange = (path: string, status: string) => {
+  const openDiffForChange = (
+    path: string,
+    status: string,
+    section: 'unstaged' | 'staged' = 'unstaged',
+    changeItem?: ChangeItem
+  ) => {
     setSelectedFile(path)
-    setBaseRef(status === 'untracked' || !repo?.has_commits ? 'EMPTY' : 'HEAD')
-    setCompareRef('WORKING')
+    setSelectedChangeSection(section)
+    if (section === 'staged') {
+      const stagedSt = changeItem?.staged_status ?? status
+      setBaseRef(stagedSt === 'added' || !repo?.has_commits ? 'EMPTY' : 'HEAD')
+      setCompareRef('STAGED')
+    } else {
+      const unstagedSt = changeItem?.unstaged_status ?? status
+      if (changeItem?.staged) {
+        setBaseRef('STAGED')
+      } else {
+        setBaseRef(unstagedSt === 'untracked' || !repo?.has_commits ? 'EMPTY' : 'HEAD')
+      }
+      setCompareRef('WORKING')
+    }
     setMainView('diff')
   }
 
@@ -354,10 +638,75 @@ export default function App() {
     }
   }
 
-  const handleToggleStage = async (path: string, currentlyStaged: boolean) => {
+  const syncSelectedFileAfterStatusChange = useCallback(
+    (
+      nextRepo: RepoStatus,
+      affectedPath?: string,
+      preferSection?: 'unstaged' | 'staged' | null
+    ) => {
+      if (!selectedFile) return
+      if (affectedPath && affectedPath !== selectedFile) return
+
+      const updated = nextRepo.changes.find((c) => c.path === selectedFile)
+      if (!updated) {
+        // File has no remaining changes (completely clean)
+        setSelectedChangeSection(null)
+        setBaseRef(nextRepo.has_commits ? 'HEAD' : 'EMPTY')
+        setCompareRef('WORKING')
+        return
+      }
+
+      const desiredSection = preferSection ?? selectedChangeSection
+      if (desiredSection === 'staged' && updated.staged) {
+        setSelectedChangeSection('staged')
+        setBaseRef(updated.staged_status === 'added' || !nextRepo.has_commits ? 'EMPTY' : 'HEAD')
+        setCompareRef('STAGED')
+      } else if (desiredSection === 'unstaged' && updated.unstaged) {
+        setSelectedChangeSection('unstaged')
+        setBaseRef(
+          updated.staged
+            ? 'STAGED'
+            : updated.unstaged_status === 'untracked' || !nextRepo.has_commits
+              ? 'EMPTY'
+              : 'HEAD'
+        )
+        setCompareRef('WORKING')
+      } else if (updated.unstaged) {
+        setSelectedChangeSection('unstaged')
+        setBaseRef(
+          updated.staged
+            ? 'STAGED'
+            : updated.unstaged_status === 'untracked' || !nextRepo.has_commits
+              ? 'EMPTY'
+              : 'HEAD'
+        )
+        setCompareRef('WORKING')
+      } else if (updated.staged) {
+        setSelectedChangeSection('staged')
+        setBaseRef(updated.staged_status === 'added' || !nextRepo.has_commits ? 'EMPTY' : 'HEAD')
+        setCompareRef('STAGED')
+      }
+    },
+    [selectedFile, selectedChangeSection]
+  )
+
+  const handleStageFile = async (path: string) => {
     try {
-      const next = currentlyStaged ? await api.unstage([path]) : await api.stage([path])
+      const next = await api.stage([path])
       setRepo(next)
+      syncSelectedFileAfterStatusChange(next, path, 'staged')
+      setRefreshToken((t) => t + 1)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleUnstageFile = async (path: string) => {
+    try {
+      const next = await api.unstage([path])
+      setRepo(next)
+      syncSelectedFileAfterStatusChange(next, path, 'unstaged')
+      setRefreshToken((t) => t + 1)
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
     }
@@ -365,28 +714,51 @@ export default function App() {
 
   const handleStageAll = async () => {
     try {
-      const paths = activeGroup ? activeGroup.files : undefined
+      const paths = activeGroup
+        ? unstagedChanges.map((c) => c.path)
+        : unstagedChanges.length < visibleChanges.length
+          ? unstagedChanges.map((c) => c.path)
+          : undefined
       const next = await api.stage(paths)
       setRepo(next)
-      notify(activeGroup ? `Staged "${activeGroup.name}" documents` : 'Staged all changes', 'success')
+      syncSelectedFileAfterStatusChange(next, undefined, 'staged')
+      setRefreshToken((t) => t + 1)
+      notify(activeGroup ? `Staged "${activeGroup.name}" documents` : 'Staged all unstaged changes', 'success')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleUnstageAll = async () => {
+    try {
+      const paths = activeGroup ? stagedChanges.map((c) => c.path) : undefined
+      const next = await api.unstage(paths)
+      setRepo(next)
+      syncSelectedFileAfterStatusChange(next, undefined, 'unstaged')
+      setRefreshToken((t) => t + 1)
+      notify(activeGroup ? `Unstaged "${activeGroup.name}" documents` : 'Unstaged all changes', 'info')
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
     }
   }
 
   const handleCommit = async (stageAll = false) => {
-    if (!amendMode && !commitMsg.trim()) {
-      notify('Enter a commit message first.', 'error')
+    const subject = commitMsg.trim()
+    const desc = commitDesc.trim()
+    const fullMessage = desc ? `${subject}\n\n${desc}` : subject
+    if (!amendMode && !subject) {
+      notify('Enter a commit subject first.', 'error')
       return
     }
     setCommitting(true)
     try {
-      const res = await api.commit(commitMsg.trim(), stageAll, amendMode)
+      const res = await api.commit(fullMessage, stageAll, amendMode)
       const wasAmend = amendMode
       setCommitMsg('')
+      setCommitDesc('')
       setAmendMode(false)
       setRepo(res.repo)
-      const hist = await api.getCommits(undefined, 60)
+      const hist = await api.getCommits(undefined, 100, showAllBranchesRef.current)
       setCommits(hist.commits)
       loadProjects()
       notify(
@@ -394,8 +766,16 @@ export default function App() {
         'success'
       )
       if (selectedFile) {
-        setBaseRef(hist.commits[0]?.parent ?? 'EMPTY')
-        setCompareRef(hist.commits[0]?.hash ?? 'HEAD')
+        const remaining = res.repo.changes.find((c) => c.path === selectedFile)
+        if (remaining?.unstaged) {
+          setSelectedChangeSection('unstaged')
+          setBaseRef('HEAD')
+          setCompareRef('WORKING')
+        } else {
+          setSelectedChangeSection(null)
+          setBaseRef(hist.commits[0]?.parent ?? 'EMPTY')
+          setCompareRef(hist.commits[0]?.hash ?? 'HEAD')
+        }
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
@@ -452,7 +832,7 @@ export default function App() {
     try {
       const res = await api.pullRemote(r)
       setRepo(res.repo)
-      const hist = await api.getCommits(undefined, 60)
+      const hist = await api.getCommits(undefined, 100, showAllBranchesRef.current)
       setCommits(hist.commits)
       loadProjects()
       setSyncLog((prev) => [`$ git pull ${r} ${res.result.branch}\n${res.result.output}`, ...prev].slice(0, 12))
@@ -473,21 +853,24 @@ export default function App() {
     setShowPushMenu(false)
 
     if (options?.forceWithLease) {
-      if (
-        !confirm(
-          `Force push (--force-with-lease) "${branch}" to "${r}"?\n\nThis rewrites remote history (for example after amending a commit) while refusing to overwrite if teammates pushed newer commits.`
-        )
-      ) {
-        return
-      }
+      const ok = await askConfirm({
+        title: 'Force Push (--force-with-lease)',
+        message: `Force push "${branch}" to "${r}"?`,
+        detail:
+          'This rewrites remote history (for example after amending a commit) while refusing to overwrite if teammates pushed newer commits.',
+        confirmLabel: 'Force Push',
+        danger: true,
+      })
+      if (!ok) return
     } else if (options?.force) {
-      if (
-        !confirm(
-          `Force push (--force) "${branch}" to "${r}"?\n\nWARNING: This unconditionally overwrites the remote branch history.`
-        )
-      ) {
-        return
-      }
+      const ok = await askConfirm({
+        title: 'Force Push (--force)',
+        message: `Force push "${branch}" to "${r}"?`,
+        detail: 'WARNING: This unconditionally overwrites the remote branch history.',
+        confirmLabel: 'Force Push',
+        danger: true,
+      })
+      if (!ok) return
     }
 
     setBusyAction('push')
@@ -518,11 +901,19 @@ export default function App() {
   const handleCreateBranch = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!newBranchName.trim()) return
+    await createBranchByName(newBranchName.trim())
+    setNewBranchName('')
+    setShowBranchPopover(false)
+  }
+
+  const createBranchByName = async (name: string) => {
     try {
-      const res = await api.createBranch(newBranchName.trim(), true)
+      lastLocalWriteRef.current = Date.now()
+      const res = await api.createBranch(name, true)
       setRepo(res.repo)
-      setNewBranchName('')
-      setShowBranchPopover(false)
+      const hist = await api.getCommits(undefined, 100, showAllBranches)
+      setCommits(hist.commits)
+      setRefreshToken((t) => t + 1)
       loadProjects()
       notify(`Switched to new branch "${res.branch.branch}"`, 'success')
     } catch (err) {
@@ -531,16 +922,57 @@ export default function App() {
   }
 
   const handleCheckoutBranch = async (name: string) => {
+    setCheckingOutTarget(name)
     try {
+      lastLocalWriteRef.current = Date.now()
       const res = await api.checkoutBranch(name)
       setRepo(res.repo)
-      const hist = await api.getCommits(undefined, 60)
+      const hist = await api.getCommits(undefined, 100, showAllBranches)
       setCommits(hist.commits)
       setShowBranchPopover(false)
+      setRefreshToken((t) => t + 1)
       loadProjects()
       notify(`Switched to branch "${res.branch.branch}"`, 'success')
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setCheckingOutTarget(null)
+    }
+  }
+
+  const handleCheckoutCommit = async (commit: CommitInfo, preferredBranch?: string) => {
+    const isCurrentlyDetached = Boolean(repo?.is_detached)
+    const headHash = repo?.head_hash ?? null
+
+    // If commit is a local branch tip, prefer checking out that local branch to avoid detaching unnecessarily
+    const target = preferredBranch ?? commit.hash
+    if (preferredBranch && !isCurrentlyDetached && repo?.branch === preferredBranch) {
+      notify(`Already on branch "${preferredBranch}".`, 'info')
+      return
+    }
+    if (!preferredBranch && headHash === commit.hash) {
+      notify(`Already checked out at commit ${commit.short_hash}.`, 'info')
+      return
+    }
+
+    setCheckingOutTarget(target)
+    try {
+      lastLocalWriteRef.current = Date.now()
+      const res = await api.checkoutRef(target)
+      setRepo(res.repo)
+      const hist = await api.getCommits(undefined, 100, showAllBranches)
+      setCommits(hist.commits)
+      setRefreshToken((t) => t + 1)
+      loadProjects()
+      if (res.checkout.is_detached) {
+        notify(`Checked out commit ${commit.short_hash} (${commit.message}) — Detached HEAD`, 'success')
+      } else {
+        notify(`Checked out branch "${res.checkout.branch}" (${commit.short_hash})`, 'success')
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setCheckingOutTarget(null)
     }
   }
 
@@ -579,6 +1011,7 @@ export default function App() {
       lastLocalWriteRef.current = Date.now()
       const res = await api.revertChange(path, base, target)
       setRepo(res.repo)
+      syncSelectedFileAfterStatusChange(res.repo, path, 'unstaged')
       setRefreshToken((t) => t + 1)
       loadProjects()
       notify(`${res.reverted.summary} (${base})`, 'success')
@@ -587,11 +1020,48 @@ export default function App() {
     }
   }
 
+  const handleStageChange = async (path: string, target: RevertTarget) => {
+    try {
+      lastLocalWriteRef.current = Date.now()
+      const res = await api.stageChange(path, target)
+      setRepo(res.repo)
+      syncSelectedFileAfterStatusChange(res.repo, path, 'unstaged')
+      setRefreshToken((t) => t + 1)
+      loadProjects()
+      notify(res.staged.summary, 'success')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleUnstageChange = async (path: string, target: RevertTarget) => {
+    try {
+      lastLocalWriteRef.current = Date.now()
+      const res = await api.unstageChange(path, target)
+      setRepo(res.repo)
+      syncSelectedFileAfterStatusChange(res.repo, path, 'staged')
+      setRefreshToken((t) => t + 1)
+      loadProjects()
+      notify(res.unstaged.summary, 'info')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
   const handleDiscard = async (path: string) => {
-    if (!confirm(`Discard uncommitted changes to "${path}"?`)) return
+    const ok = await askConfirm({
+      title: 'Discard Local Changes',
+      message: `Discard all uncommitted changes to "${path}"?`,
+      detail: 'The document will be reverted to match HEAD (or removed if untracked).',
+      confirmLabel: 'Discard Changes',
+      danger: true,
+    })
+    if (!ok) return
     try {
       const next = await api.discard(path)
       setRepo(next)
+      syncSelectedFileAfterStatusChange(next, path, null)
+      setRefreshToken((t) => t + 1)
       loadProjects()
       notify(`Discarded local changes to ${path}`, 'info')
     } catch (err) {
@@ -606,8 +1076,22 @@ export default function App() {
       {/* Top Navigation Bar */}
       <header className="h-14 shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 flex items-center justify-between gap-3 z-20">
         <div className="flex items-center gap-3 min-w-0">
-          {/* Brand */}
+          {/* Brand + Sidebar Collapse/Expand Toggle */}
           <div className="flex items-center gap-2 shrink-0">
+            {repo?.is_git_repo && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed((c) => !c)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition"
+                title={sidebarCollapsed ? 'Expand sidebar menu' : 'Collapse sidebar menu'}
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeftOpen className="w-4 h-4" />
+                ) : (
+                  <PanelLeftClose className="w-4 h-4" />
+                )}
+              </button>
+            )}
             <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-sm">
               <FileDiff className="w-4 h-4" />
             </div>
@@ -635,9 +1119,14 @@ export default function App() {
             <div className="relative">
               <button
                 onClick={() => setShowBranchPopover((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
+                  repo.is_detached
+                    ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+                title={repo.is_detached ? 'Detached HEAD — click to switch branch or create a branch here' : `Current branch: ${repo.branch}`}
               >
-                <GitBranch className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                <GitBranch className={`w-3.5 h-3.5 ${repo.is_detached ? 'text-amber-600 dark:text-amber-400' : 'text-violet-600 dark:text-violet-400'}`} />
                 <span>{repo.branch}</span>
               </button>
 
@@ -897,9 +1386,18 @@ export default function App() {
         </div>
       ) : (
         <div className="flex-1 flex min-h-0">
-          {/* Left Sidebar */}
-          <aside className="w-80 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col min-h-0">
-            <div className="grid grid-cols-4 border-b border-slate-200 dark:border-slate-800 p-1.5 gap-1 bg-slate-50/70 dark:bg-slate-950/60">
+          {/* Left Sidebar (Expanded or Collapsed Rail) */}
+          {sidebarCollapsed ? (
+            <aside className="w-12 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col items-center py-2 gap-1.5 min-h-0 select-none">
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition"
+                title="Expand sidebar menu"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+              <div className="w-6 border-t border-slate-200 dark:border-slate-800 my-0.5" />
               {[
                 { id: 'changes', label: 'Changes', Icon: FileDiff, badge: visibleChanges.length },
                 { id: 'docs', label: 'Docs', Icon: Files, badge: repo.files.length },
@@ -910,19 +1408,72 @@ export default function App() {
                 return (
                   <button
                     key={id}
+                    type="button"
                     onClick={() => {
                       setTab(id as SidebarTab)
+                      setSidebarCollapsed(false)
                       if (id === 'history') setMainView('history')
                       else if (id === 'sync') setMainView('sync')
                       else setMainView('diff')
                     }}
-                    className={`flex flex-col items-center justify-center py-1.5 px-1 rounded-lg text-[11px] font-semibold transition relative ${
+                    className={`relative p-2 rounded-lg transition ${
                       active
-                        ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-sm border border-slate-200/80 dark:border-slate-700'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-200 dark:ring-indigo-800'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
+                    title={`${label} (click to expand)`}
                   >
-                    <Icon className="w-3.5 h-3.5 mb-0.5" />
+                    <Icon className="w-4 h-4" />
+                    {badge > 0 && (
+                      <span
+                        className={`absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 flex items-center justify-center text-[9px] rounded-full font-bold ${
+                          id === 'sync'
+                            ? 'bg-sky-500 text-white'
+                            : 'bg-indigo-600 text-white'
+                        }`}
+                      >
+                        {badge > 99 ? '99+' : badge}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </aside>
+          ) : (
+            <>
+              <aside
+                style={{ width: `${sidebarWidth}px` }}
+                className="shrink-0 bg-white dark:bg-slate-900 flex flex-col min-h-0 overflow-hidden"
+              >
+                <div className="grid grid-cols-4 border-b border-slate-200 dark:border-slate-800 p-1.5 gap-1 bg-slate-50/70 dark:bg-slate-950/60">
+                  {[
+                    { id: 'changes', label: 'Changes', Icon: FileDiff, badge: visibleChanges.length },
+                    { id: 'docs', label: 'Docs', Icon: Files, badge: repo.files.length },
+                    { id: 'history', label: 'History', Icon: History, badge: 0 },
+                    { id: 'sync', label: 'Sync', Icon: CloudUpload, badge: incomingCount },
+                  ].map(({ id, label, Icon, badge }) => {
+                    const active = tab === id
+                    return (
+                      <button
+                        key={id}
+                        onClick={() => {
+                          if (active) {
+                            setSidebarCollapsed(true)
+                            return
+                          }
+                          setTab(id as SidebarTab)
+                          if (id === 'history') setMainView('history')
+                          else if (id === 'sync') setMainView('sync')
+                          else setMainView('diff')
+                        }}
+                        title={active ? `Click again to collapse sidebar` : label}
+                        className={`flex flex-col items-center justify-center py-1.5 px-1 rounded-lg text-[11px] font-semibold transition relative ${
+                          active
+                            ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-sm border border-slate-200/80 dark:border-slate-700'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 mb-0.5" />
                     <span>{label}</span>
                     {badge > 0 && (
                       <span
@@ -1018,52 +1569,69 @@ export default function App() {
             )}
 
             {/* Sidebar List */}
-            <div className="flex-1 overflow-auto p-2.5 space-y-1">
-              {tab === 'changes' && (
-                <>
-                  {filteredChanges.length === 0 ? (
-                    <div className="py-10 px-4 text-center space-y-2">
-                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Working tree is clean
-                      </p>
-                      <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                        Edit or drop an updated .docx, .pdf, or .xlsx document to see live diffs.
-                      </p>
+            {tab === 'changes' ? (
+              <div
+                ref={changesSplitContainerRef}
+                style={{ gridTemplateRows: `${unstagedSplitPct}fr 10px ${100 - unstagedSplitPct}fr` }}
+                className="flex-1 grid min-h-0 overflow-hidden mt-2 border-t border-slate-200 dark:border-slate-800"
+              >
+                {/* TOP PANE: Unstaged */}
+                <div className="min-h-0 flex flex-col overflow-hidden">
+                  <div className="px-3 py-1.5 bg-slate-50/90 dark:bg-slate-900/90 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        Unstaged
+                      </span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {unstagedChanges.length}
+                      </span>
                     </div>
-                  ) : (
-                    <>
-                      <div className="flex items-center justify-between px-1.5 py-1">
-                        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                          Changed Documents ({filteredChanges.length})
-                        </span>
-                        <button
-                          onClick={handleStageAll}
-                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
-                        >
-                          Stage {activeGroup ? 'Group' : 'All'}
-                        </button>
+                    <button
+                      type="button"
+                      disabled={unstagedChanges.length === 0}
+                      onClick={handleStageAll}
+                      className="px-2.5 py-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 hover:border-emerald-300 dark:hover:border-emerald-700 hover:text-emerald-700 dark:hover:text-emerald-300 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:pointer-events-none transition"
+                      title={activeGroup ? `Stage all unstaged in "${activeGroup.name}"` : 'Stage all unstaged files'}
+                    >
+                      Stage{unstagedChanges.length > 1 ? ' All' : ''}
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-auto p-1.5 space-y-0.5">
+                    {unstagedChanges.length === 0 ? (
+                      <div className="h-full flex flex-col items-center justify-center px-4 py-4 text-center">
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                          No unstaged changes
+                        </p>
                       </div>
-                      {filteredChanges.map((ch) => {
-                        const active = selectedFile === ch.path && mainView === 'diff'
+                    ) : (
+                      unstagedChanges.map((ch) => {
+                        const active =
+                          selectedFile === ch.path &&
+                          selectedChangeSection === 'unstaged' &&
+                          mainView === 'diff'
+                        const rowStatus = ch.unstaged_status ?? ch.status
                         return (
                           <div
-                            key={ch.path}
-                            onClick={() => openDiffForChange(ch.path, ch.status)}
-                            className={`group flex items-center gap-2 px-2 py-2 rounded-lg cursor-pointer transition ${
+                            key={`unstaged:${ch.path}`}
+                            onClick={() => openDiffForChange(ch.path, rowStatus, 'unstaged', ch)}
+                            onContextMenu={(e) => {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setFileCtxMenu({
+                                x: Math.min(e.clientX, window.innerWidth - 210),
+                                y: Math.min(e.clientY, window.innerHeight - 170),
+                                change: ch,
+                                section: 'unstaged',
+                              })
+                            }}
+                            className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition ${
                               active
                                 ? 'bg-indigo-50 dark:bg-indigo-950/60 ring-1 ring-indigo-200 dark:ring-indigo-800'
                                 : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
                             }`}
                           >
-                            <input
-                              type="checkbox"
-                              checked={ch.staged}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={() => handleToggleStage(ch.path, ch.staged)}
-                              className="rounded border-slate-300 dark:border-slate-600 text-indigo-600 shrink-0"
-                              title={ch.staged ? 'Unstage' : 'Stage'}
-                            />
-                            <FileCategoryIcon category={ch.category} className="w-3.5 h-3.5" />
+                            <FileCategoryIcon category={ch.category} className="w-3.5 h-3.5 shrink-0" />
                             <div className="min-w-0 flex-1">
                               <p className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
                                 {ch.name}
@@ -1073,6 +1641,18 @@ export default function App() {
                               )}
                             </div>
                             <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleStageFile(ch.path)
+                              }}
+                              className="opacity-0 group-hover:opacity-100 p-1 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition"
+                              title="Stage file"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation()
                                 handleDiscard(ch.path)
@@ -1082,16 +1662,163 @@ export default function App() {
                             >
                               <RotateCcw className="w-3 h-3" />
                             </button>
-                            <StatusPill status={ch.status} />
+                            <StatusPill status={rowStatus} />
                           </div>
                         )
-                      })}
-                    </>
-                  )}
-                </>
-              )}
+                      })
+                    )}
+                  </div>
+                </div>
 
-              {tab === 'docs' && (
+                {/* Draggable Splitter between Unstaged and Staged */}
+                <div
+                  role="separator"
+                  tabIndex={0}
+                  aria-orientation="horizontal"
+                  aria-label="Resize Unstaged and Staged panes"
+                  aria-valuenow={Math.round(unstagedSplitPct)}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return
+                    e.preventDefault()
+                    e.currentTarget.setPointerCapture(e.pointerId)
+                    setIsResizingSplit(true)
+                  }}
+                  onPointerMove={(e) => {
+                    if (!isResizingSplit) return
+                    updateSplitFromClientY(e.clientY)
+                  }}
+                  onPointerUp={(e) => {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId)
+                    }
+                    setIsResizingSplit(false)
+                  }}
+                  onPointerCancel={() => setIsResizingSplit(false)}
+                  onDoubleClick={() => {
+                    setIsResizingSplit(false)
+                    setUnstagedSplitPct(50)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setUnstagedSplitPct((p) => Math.max(12, Math.round(p - 5)))
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setUnstagedSplitPct((p) => Math.min(88, Math.round(p + 5)))
+                    } else if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      setUnstagedSplitPct(50)
+                    }
+                  }}
+                  title="Drag to resize Unstaged / Staged panes (double-click to reset to 50/50)"
+                  className={`group/split h-[10px] cursor-row-resize flex items-center justify-center border-y transition-colors select-none touch-none focus:outline-none ${
+                    isResizingSplit
+                      ? 'bg-indigo-100 dark:bg-indigo-950/80 border-indigo-400 dark:border-indigo-600'
+                      : 'bg-slate-100/90 dark:bg-slate-900/95 border-slate-200 dark:border-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 hover:border-indigo-300 dark:hover:border-indigo-700'
+                  }`}
+                >
+                  <span
+                    className={`w-10 h-1 rounded-full transition-colors ${
+                      isResizingSplit
+                        ? 'bg-indigo-500'
+                        : 'bg-slate-300 dark:bg-slate-700 group-hover/split:bg-indigo-400 dark:group-hover/split:bg-indigo-500'
+                    }`}
+                  />
+                </div>
+
+                {/* BOTTOM PANE: Staged */}
+                <div className="min-h-0 flex flex-col overflow-hidden">
+                  <div className="px-3 py-1.5 bg-slate-50/90 dark:bg-slate-900/90 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        Staged
+                      </span>
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.2 rounded-full ${
+                          stagedChanges.length > 0
+                            ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {stagedChanges.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={stagedChanges.length === 0}
+                      onClick={handleUnstageAll}
+                      className="px-2.5 py-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-amber-950/50 hover:border-amber-300 dark:hover:border-amber-700 hover:text-amber-700 dark:hover:text-amber-300 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:pointer-events-none transition"
+                      title={activeGroup ? `Unstage all staged in "${activeGroup.name}"` : 'Unstage all staged files'}
+                    >
+                      Unstage{stagedChanges.length > 1 ? ' All' : ''}
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-auto p-1.5 space-y-0.5">
+                    {stagedChanges.length === 0 ? (
+                      <div className="h-full flex flex-col items-center justify-center px-4 py-4 text-center">
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                          No staged changes
+                        </p>
+                      </div>
+                    ) : (
+                      stagedChanges.map((ch) => {
+                        const active =
+                          selectedFile === ch.path &&
+                          selectedChangeSection === 'staged' &&
+                          mainView === 'diff'
+                        const rowStatus = ch.staged_status ?? ch.status
+                        return (
+                          <div
+                            key={`staged:${ch.path}`}
+                            onClick={() => openDiffForChange(ch.path, rowStatus, 'staged', ch)}
+                            onContextMenu={(e) => {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setFileCtxMenu({
+                                x: Math.min(e.clientX, window.innerWidth - 210),
+                                y: Math.min(e.clientY, window.innerHeight - 170),
+                                change: ch,
+                                section: 'staged',
+                              })
+                            }}
+                            className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition ${
+                              active
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 ring-1 ring-emerald-300 dark:ring-emerald-800'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                            }`}
+                          >
+                            <FileCategoryIcon category={ch.category} className="w-3.5 h-3.5 shrink-0" />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                                {ch.name}
+                              </p>
+                              {ch.path !== ch.name && (
+                                <p className="text-[10px] text-slate-400 truncate">{ch.path}</p>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleUnstageFile(ch.path)
+                              }}
+                              className="opacity-0 group-hover:opacity-100 p-1 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/60 transition"
+                              title="Unstage file"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <StatusPill status={rowStatus} />
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-auto p-2.5 space-y-1">
+                {tab === 'docs' && (
                 <>
                   <div className="px-1.5 py-1 flex items-center justify-between">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
@@ -1141,30 +1868,66 @@ export default function App() {
               {tab === 'history' && (
                 <div className="space-y-1">
                   <p className="px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                    Recent Snapshots ({commits.length})
+                    Commit Tree ({commits.length})
                   </p>
-                  {commits.map((c) => (
-                    <button
-                      key={c.hash}
-                      onClick={() => setMainView('history')}
-                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition space-y-0.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <code className="text-[11px] font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                          {c.short_hash}
-                        </code>
-                        <span className="text-[10px] text-slate-400">
-                          {new Date(c.date).toLocaleDateString()}
-                        </span>
-                      </div>
-                      <p className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
-                        {c.message}
-                      </p>
-                      <p className="text-[10px] text-slate-400">
-                        {c.files.length} document(s) • {c.author}
-                      </p>
-                    </button>
-                  ))}
+                  <p className="px-1.5 pb-1 text-[10px] text-slate-400">
+                    Double-click any commit to check it out
+                  </p>
+                  {commits.map((c) => {
+                    const isHead = Boolean(c.is_head || (repo.head_hash && c.hash === repo.head_hash))
+                    const localRef = c.refs
+                      .map((r) => (r.startsWith('HEAD -> ') ? r.slice('HEAD -> '.length).trim() : r.trim()))
+                      .find(
+                        (r) =>
+                          r &&
+                          r !== 'HEAD' &&
+                          !r.startsWith('tag: ') &&
+                          !r.includes('/')
+                      )
+                    return (
+                      <button
+                        key={c.hash}
+                        onClick={() => {
+                          setSelectedCommitHash(c.hash)
+                          setMainView('history')
+                        }}
+                        onDoubleClick={() => handleCheckoutCommit(c, localRef)}
+                        className={`w-full text-left px-2.5 py-2 rounded-lg transition space-y-0.5 ${
+                          isHead
+                            ? 'bg-indigo-50 dark:bg-indigo-950/60 ring-1 ring-indigo-200 dark:ring-indigo-800'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                        }`}
+                        title={
+                          isHead
+                            ? `Active HEAD (${c.short_hash})`
+                            : `Double-click to checkout ${localRef ?? c.short_hash}`
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isHead && <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />}
+                            <code className="text-[11px] font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                              {c.short_hash}
+                            </code>
+                            {localRef && (
+                              <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded-full bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 truncate max-w-[90px]">
+                                {localRef}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400 shrink-0">
+                            {new Date(c.date).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <p className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                          {c.message}
+                        </p>
+                        <p className="text-[10px] text-slate-400">
+                          {c.files.length} document(s) • {c.author}
+                        </p>
+                      </button>
+                    )
+                  })}
                 </div>
               )}
 
@@ -1181,11 +1944,31 @@ export default function App() {
                   </p>
                 </div>
               )}
-            </div>
+              </div>
+            )}
 
             {/* Commit Box */}
             {tab === 'changes' && (
               <div className="border-t border-slate-200 dark:border-slate-800 p-3 bg-slate-50/70 dark:bg-slate-950/60 space-y-2">
+                <input
+                  type="text"
+                  value={commitMsg}
+                  onChange={(e) => setCommitMsg(e.target.value)}
+                  placeholder={
+                    amendMode
+                      ? 'Commit subject (blank keeps existing)…'
+                      : 'Commit subject'
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <textarea
+                  rows={2}
+                  value={commitDesc}
+                  onChange={(e) => setCommitDesc(e.target.value)}
+                  placeholder="Description (optional)"
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 resize-none focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+
                 {repo.has_commits && (
                   <label className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
                     <span className="inline-flex items-center gap-1.5 font-medium">
@@ -1201,7 +1984,7 @@ export default function App() {
                         }}
                         className="rounded border-slate-300 dark:border-slate-600 text-amber-600 focus:ring-amber-500/30"
                       />
-                      Amend last commit
+                      Amend
                     </span>
                     {commits[0] && (
                       <code className="font-mono text-[10px] text-slate-400">
@@ -1217,57 +2000,126 @@ export default function App() {
                   </p>
                 )}
 
-                <textarea
-                  rows={2}
-                  value={commitMsg}
-                  onChange={(e) => setCommitMsg(e.target.value)}
-                  placeholder={
-                    amendMode
-                      ? 'Edit commit message (or leave blank to keep existing)…'
-                      : 'Describe your document changes…'
-                  }
-                  className="w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 resize-none focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-                />
                 <div className="flex gap-1.5">
-                  <button
-                    disabled={
-                      committing ||
-                      (amendMode
-                        ? visibleChanges.length === 0 && !commitMsg.trim()
-                        : visibleChanges.length === 0 || !commitMsg.trim())
-                    }
-                    onClick={() => handleCommit(true)}
-                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-45 transition ${
-                      amendMode
-                        ? 'bg-amber-600 hover:bg-amber-700'
-                        : 'bg-indigo-600 hover:bg-indigo-700'
-                    }`}
-                  >
-                    {committing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    {amendMode
-                      ? visibleChanges.length > 0
-                        ? `Amend All (${visibleChanges.length})`
-                        : 'Amend Commit'
-                      : `Commit All (${visibleChanges.length})`}
-                  </button>
-                  {visibleChanges.some((c) => c.staged) && (
+                  {totalStagedCount > 0 ? (
+                    <>
+                      <button
+                        disabled={committing || (!amendMode && !commitMsg.trim())}
+                        onClick={() => handleCommit(false)}
+                        className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-45 transition ${
+                          amendMode
+                            ? 'bg-amber-600 hover:bg-amber-700'
+                            : 'bg-emerald-600 hover:bg-emerald-700'
+                        }`}
+                      >
+                        {committing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {amendMode
+                          ? `Amend Staged (${totalStagedCount})`
+                          : `Commit Staged (${totalStagedCount})`}
+                      </button>
+                      {totalUnstagedCount > 0 && (
+                        <button
+                          disabled={committing || (!amendMode && !commitMsg.trim())}
+                          onClick={() => handleCommit(true)}
+                          className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold disabled:opacity-45 transition"
+                          title="Stage all unstaged changes and commit everything"
+                        >
+                          All
+                        </button>
+                      )}
+                    </>
+                  ) : (
                     <button
-                      disabled={committing || (!amendMode && !commitMsg.trim())}
-                      onClick={() => handleCommit(false)}
-                      className={`px-2.5 py-2 rounded-lg border text-xs font-semibold disabled:opacity-45 transition ${
+                      disabled={
+                        committing ||
+                        (amendMode
+                          ? visibleChanges.length === 0 && !commitMsg.trim()
+                          : visibleChanges.length === 0 || !commitMsg.trim())
+                      }
+                      onClick={() => handleCommit(true)}
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-45 transition ${
                         amendMode
-                          ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60'
-                          : 'border-indigo-200 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
+                          ? 'bg-amber-600 hover:bg-amber-700'
+                          : 'bg-indigo-600 hover:bg-indigo-700'
                       }`}
-                      title={amendMode ? 'Amend with only staged files' : 'Commit only staged files'}
                     >
-                      {amendMode ? 'Amend Staged' : 'Staged'}
+                      {committing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {amendMode
+                        ? visibleChanges.length > 0
+                          ? `Amend All (${visibleChanges.length})`
+                          : 'Amend Commit'
+                        : `Commit All (${visibleChanges.length})`}
                     </button>
                   )}
                 </div>
               </div>
             )}
-          </aside>
+              </aside>
+
+              {/* Draggable Horizontal Resizer (Left / Right) */}
+              <div
+                role="separator"
+                tabIndex={0}
+                aria-orientation="vertical"
+                aria-label="Resize sidebar menu width"
+                aria-valuenow={Math.round(sidebarWidth)}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return
+                  e.preventDefault()
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  setIsResizingSidebar(true)
+                }}
+                onPointerMove={(e) => {
+                  if (!isResizingSidebar) return
+                  if (e.clientX < 135) {
+                    setIsResizingSidebar(false)
+                    setSidebarCollapsed(true)
+                    return
+                  }
+                  const maxW = Math.min(640, Math.max(360, Math.floor(window.innerWidth * 0.6)))
+                  const nextW = Math.max(220, Math.min(maxW, Math.round(e.clientX)))
+                  setSidebarWidth(nextW)
+                }}
+                onPointerUp={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                  setIsResizingSidebar(false)
+                }}
+                onPointerCancel={() => setIsResizingSidebar(false)}
+                onDoubleClick={() => {
+                  setIsResizingSidebar(false)
+                  setSidebarWidth(320)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault()
+                    setSidebarWidth((w) => Math.max(220, w - 20))
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault()
+                    setSidebarWidth((w) => Math.min(640, w + 20))
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setSidebarWidth(320)
+                  }
+                }}
+                title="Drag left/right to resize sidebar (double-click to reset width, drag past left edge to collapse)"
+                className={`group/hsplit w-[6px] shrink-0 cursor-col-resize flex items-center justify-center border-x transition-colors select-none touch-none focus:outline-none ${
+                  isResizingSidebar
+                    ? 'bg-indigo-100 dark:bg-indigo-950/80 border-indigo-400 dark:border-indigo-600'
+                    : 'bg-slate-100/70 dark:bg-slate-900/90 border-slate-200 dark:border-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 hover:border-indigo-300 dark:hover:border-indigo-700'
+                }`}
+              >
+                <span
+                  className={`h-10 w-1 rounded-full transition-colors ${
+                    isResizingSidebar
+                      ? 'bg-indigo-500'
+                      : 'bg-slate-300 dark:bg-slate-700 group-hover/hsplit:bg-indigo-400 dark:group-hover/hsplit:bg-indigo-500'
+                  }`}
+                />
+              </div>
+            </>
+          )}
 
           {/* Main Content Workspace */}
           <main className="flex-1 min-w-0 min-h-0 flex flex-col">
@@ -1304,14 +2156,26 @@ export default function App() {
             ) : mainView === 'history' ? (
               <HistoryView
                 commits={filteredHistoryCommits}
+                branches={repo.branches}
+                currentBranch={repo.branch}
+                headHash={repo.head_hash ?? null}
+                isDetached={Boolean(repo.is_detached)}
+                showAllBranches={showAllBranches}
+                onToggleAllBranches={handleToggleAllBranches}
                 filterFile={historyFilterFile}
                 onClearFilter={() => setHistoryFilterFile(null)}
+                selectedCommitHash={selectedCommitHash}
+                checkingOutTarget={checkingOutTarget}
+                onCheckoutCommit={handleCheckoutCommit}
+                onCheckoutBranch={handleCheckoutBranch}
+                onCreateBranch={createBranchByName}
                 onSelectCommitFile={(filePath, base, compare) => {
                   setSelectedFile(filePath)
                   setBaseRef(base)
                   setCompareRef(compare)
                   setMainView('diff')
                 }}
+                onNotify={notify}
               />
             ) : selectedFile ? (
               <DiffViewer
@@ -1327,6 +2191,9 @@ export default function App() {
                 }}
                 onRestoreVersion={handleRestoreVersion}
                 onRevertChange={handleRevertChange}
+                onStageChange={handleStageChange}
+                onUnstageChange={handleUnstageChange}
+                onConfirm={askConfirm}
               />
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center gap-3 bg-white dark:bg-slate-900">
@@ -1379,6 +2246,91 @@ export default function App() {
             notify('Saved related document groups.', 'success')
           }}
         />
+      )}
+
+      {/* In-app Native-Style Confirm Modal */}
+      <ConfirmModal options={confirmState?.options ?? null} onResolve={resolveConfirm} />
+
+      {/* Custom Desktop Context Menu for Changed Files */}
+      {fileCtxMenu && (
+        <div
+          style={{ left: fileCtxMenu.x, top: fileCtxMenu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-700 py-1.5 text-xs select-none"
+        >
+          <div className="px-3 py-1 border-b border-slate-100 dark:border-slate-800 mb-1">
+            <p className="font-medium text-slate-800 dark:text-slate-100 truncate">
+              {fileCtxMenu.change.name}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const { change, section } = fileCtxMenu
+              setFileCtxMenu(null)
+              openDiffForChange(
+                change.path,
+                (section === 'staged' ? change.staged_status : change.unstaged_status) ?? change.status,
+                section,
+                change
+              )
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+          >
+            <FileDiff className="w-3.5 h-3.5" />
+            <span>Open Diff</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const { change, section } = fileCtxMenu
+              setFileCtxMenu(null)
+              if (section === 'staged') {
+                handleUnstageFile(change.path)
+              } else {
+                handleStageFile(change.path)
+              }
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+          >
+            {fileCtxMenu.section === 'staged' ? (
+              <Minus className="w-3.5 h-3.5 text-amber-500" />
+            ) : (
+              <Plus className="w-3.5 h-3.5 text-emerald-500" />
+            )}
+            <span>{fileCtxMenu.section === 'staged' ? 'Unstage Document' : 'Stage Document'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              const p = fileCtxMenu.change.path
+              setFileCtxMenu(null)
+              try {
+                await navigator.clipboard.writeText(p)
+                notify(`Copied path "${p}"`, 'info')
+              } catch {
+                // ignore
+              }
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Copy Relative Path</span>
+          </button>
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+          <button
+            type="button"
+            onClick={() => {
+              const p = fileCtxMenu.change.path
+              setFileCtxMenu(null)
+              handleDiscard(p)
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Discard Changes…</span>
+          </button>
+        </div>
       )}
 
       {/* Toast Notifications */}

@@ -1,19 +1,25 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Info,
+  Layers,
   Link2,
   Loader2,
   Maximize2,
+  Minus,
   Move,
+  Plus,
+  RotateCcw,
   SlidersHorizontal,
   Unlink2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import type { VisualDiffPayload, VisualPageDiff } from '../types'
+import type { RevertTarget, VisualDiffPayload, VisualPageDiff } from '../types'
 
 interface VisualDiffPaneProps {
   visual: VisualDiffPayload | null
@@ -23,6 +29,11 @@ interface VisualDiffPaneProps {
   onlyChanges: boolean
   baseLabel: string
   compareLabel: string
+  canRevert?: boolean
+  stageActionMode?: 'stage' | 'unstage' | null
+  revertingKey?: string | null
+  onRevert?: (key: string, target: RevertTarget) => void
+  onStageAction?: (key: string, target: RevertTarget) => void
 }
 
 const ZOOM_PRESETS = [
@@ -65,8 +76,14 @@ export function VisualDiffPane({
   onlyChanges,
   baseLabel,
   compareLabel,
+  canRevert = false,
+  stageActionMode = null,
+  revertingKey = null,
+  onRevert,
+  onStageAction,
 }: VisualDiffPaneProps) {
   const [showHighlights, setShowHighlights] = useState(true)
+  const [showDiscardOverlays, setShowDiscardOverlays] = useState(true)
   const [useSlider, setUseSlider] = useState(false)
   const [syncZoom, setSyncZoom] = useState(true)
   const [baseZoom, setBaseZoom] = useState(100)
@@ -211,6 +228,21 @@ export function VisualDiffPane({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {(canRevert || stageActionMode) && Boolean(visual.can_visual_discard) && (visual.changed_pages ?? 0) > 0 && (
+            <button
+              onClick={() => setShowDiscardOverlays((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                showDiscardOverlays
+                  ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300'
+                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+              title="Show or hide clickable Stage / Discard buttons over changed visual regions"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Region Actions
+            </button>
+          )}
+
           {viewMode === 'side-by-side' && (
             <>
               <button
@@ -317,7 +349,7 @@ export function VisualDiffPane({
         </div>
       </div>
 
-      <div className="p-5 space-y-6">
+      <div className={`p-5 space-y-6 transition-opacity ${loading ? 'opacity-60' : 'opacity-100'}`}>
         {visiblePages.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center text-sm text-slate-400">
             No changed pages to display. Turn off "Only Changes" to view identical pages.
@@ -325,10 +357,11 @@ export function VisualDiffPane({
         ) : (
           visiblePages.map((pg) => (
             <VisualPageCard
-              key={pg.page}
+              key={`${visual.cache_key ?? 'v'}-${pg.page}`}
               page={pg}
               viewMode={viewMode}
               showHighlights={showHighlights}
+              showDiscardOverlays={showDiscardOverlays}
               useSlider={useSlider}
               syncZoom={syncZoom}
               baseZoom={baseZoom}
@@ -339,6 +372,11 @@ export function VisualDiffPane({
               onResetSide={(side) => applyZoom(side, () => 100)}
               baseLabel={baseLabel}
               compareLabel={compareLabel}
+              canRevert={canRevert && Boolean(onRevert)}
+              stageActionMode={onStageAction ? stageActionMode : null}
+              revertingKey={revertingKey}
+              onRevert={onRevert}
+              onStageAction={onStageAction}
             />
           ))
         )}
@@ -351,6 +389,7 @@ function VisualPageCard({
   page,
   viewMode,
   showHighlights,
+  showDiscardOverlays,
   useSlider,
   syncZoom,
   baseZoom,
@@ -361,10 +400,16 @@ function VisualPageCard({
   onResetSide,
   baseLabel,
   compareLabel,
+  canRevert,
+  stageActionMode,
+  revertingKey,
+  onRevert,
+  onStageAction,
 }: {
   page: VisualPageDiff
   viewMode: 'side-by-side' | 'inline'
   showHighlights: boolean
+  showDiscardOverlays: boolean
   useSlider: boolean
   syncZoom: boolean
   baseZoom: number
@@ -375,13 +420,37 @@ function VisualPageCard({
   onResetSide: (side: 'base' | 'compare' | 'both') => void
   baseLabel: string
   compareLabel: string
+  canRevert: boolean
+  stageActionMode: 'stage' | 'unstage' | null
+  revertingKey: string | null
+  onRevert?: (key: string, target: RevertTarget) => void
+  onStageAction?: (key: string, target: RevertTarget) => void
 }) {
   const [sliderPct, setSliderPct] = useState(50)
+  const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null)
+  const [showRegionsList, setShowRegionsList] = useState(false)
   const leftPaneRef = useRef<HTMLDivElement | null>(null)
   const rightPaneRef = useRef<HTMLDivElement | null>(null)
   const singlePaneRef = useRef<HTMLDivElement | null>(null)
   const sliderPaneRef = useRef<HTMLDivElement | null>(null)
   const syncingRef = useRef(false)
+
+  const regions = page.regions ?? []
+  const discardableRegions = regions.filter((r) => Boolean(r.revert_target))
+  const hasAnyAction = canRevert || Boolean(stageActionMode)
+  const pageRevKey = `visual-page-${page.page}`
+  const pageStageKey = `visual-page-stg-${page.page}`
+  const pageDiscardLabel =
+    page.status === 'added'
+      ? 'Remove Page'
+      : page.status === 'deleted'
+        ? 'Restore Page'
+        : 'Discard Page'
+  const showInteractiveBoxes =
+    hasAnyAction &&
+    showDiscardOverlays &&
+    page.status === 'modified' &&
+    discardableRegions.length > 0
 
   // Non-passive native Ctrl+Scroll listeners directly on each file pane!
   useNonPassiveCtrlWheel(leftPaneRef, (delta) => {
@@ -466,26 +535,287 @@ function VisualPageCard({
       ? { width: '100%', height: 'auto', maxWidth: '100%' }
       : { width: `${z}%`, height: 'auto', maxWidth: 'none' }
 
+  const renderRegionOverlays = (interactive: boolean) => {
+    if (page.status !== 'modified' || regions.length === 0) return null
+    if (!interactive && !hoveredRegionId) return null
+    if (interactive && !showInteractiveBoxes) return null
+
+    return (
+      <div className="absolute inset-0 pointer-events-none">
+        {regions.map((region) => {
+          const isHovered = hoveredRegionId === region.id
+          const regKey = `visual-region-${page.page}-${region.id}`
+          const regStageKey = `visual-region-stg-${page.page}-${region.id}`
+          const isReverting = revertingKey === regKey
+          const isStaging = revertingKey === regStageKey
+          const hasTarget = Boolean(region.revert_target)
+
+          if (!interactive) {
+            if (!isHovered) return null
+            return (
+              <div
+                key={region.id}
+                style={{
+                  left: `${region.x_pct}%`,
+                  top: `${region.y_pct}%`,
+                  width: `${region.w_pct}%`,
+                  height: `${region.h_pct}%`,
+                }}
+                className="absolute rounded ring-2 ring-rose-500 bg-rose-500/15 transition-all pointer-events-none"
+              />
+            )
+          }
+
+          if (!hasTarget) return null
+
+          const placeBelow = region.y_pct < 6
+          const alignLeft = region.x_pct + region.w_pct < 18
+
+          return (
+            <div
+              key={region.id}
+              style={{
+                left: `${region.x_pct}%`,
+                top: `${region.y_pct}%`,
+                width: `${region.w_pct}%`,
+                height: `${region.h_pct}%`,
+              }}
+              onMouseEnter={() => setHoveredRegionId(region.id)}
+              onMouseLeave={() => setHoveredRegionId((prev) => (prev === region.id ? null : prev))}
+              className={`absolute rounded pointer-events-auto transition-all ${
+                isHovered || isReverting || isStaging
+                  ? 'ring-2 ring-indigo-500 bg-indigo-500/10 z-20'
+                  : 'hover:ring-2 hover:ring-indigo-400/80 z-10'
+              }`}
+              title={`Visual change #${region.index + 1}: ${region.label}`}
+            >
+              <div
+                className={`absolute ${placeBelow ? 'top-full mt-1' : '-top-6'} ${
+                  alignLeft ? 'left-0' : 'right-0'
+                } inline-flex items-center gap-1`}
+              >
+                {stageActionMode && onStageAction && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (region.revert_target) {
+                        onStageAction(regStageKey, region.revert_target)
+                      }
+                    }}
+                    disabled={revertingKey !== null}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap border shadow-sm transition cursor-pointer disabled:opacity-50 ${
+                      stageActionMode === 'unstage'
+                        ? isHovered || isStaging
+                          ? 'bg-amber-600 text-white border-amber-700 opacity-100'
+                          : 'bg-white/95 dark:bg-slate-900/95 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700 opacity-90 hover:opacity-100'
+                        : isHovered || isStaging
+                          ? 'bg-emerald-600 text-white border-emerald-700 opacity-100'
+                          : 'bg-white/95 dark:bg-slate-900/95 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 opacity-90 hover:opacity-100'
+                    }`}
+                    title={
+                      stageActionMode === 'unstage'
+                        ? `Unstage "${region.label}"`
+                        : `Stage "${region.label}"`
+                    }
+                  >
+                    {isStaging ? (
+                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    ) : stageActionMode === 'unstage' ? (
+                      <Minus className="w-2.5 h-2.5" />
+                    ) : (
+                      <Plus className="w-2.5 h-2.5" />
+                    )}
+                    {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                  </button>
+                )}
+                {canRevert && onRevert && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (region.revert_target) {
+                        onRevert(regKey, region.revert_target)
+                      }
+                    }}
+                    disabled={revertingKey !== null}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap border shadow-sm transition cursor-pointer disabled:opacity-50 ${
+                      isHovered || isReverting
+                        ? 'bg-rose-600 text-white border-rose-700 opacity-100 scale-100'
+                        : 'bg-white/95 dark:bg-slate-900/95 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700 opacity-85 hover:opacity-100 hover:bg-rose-50 dark:hover:bg-rose-950'
+                    }`}
+                    title={`Discard "${region.label}" back to ${baseLabel}`}
+                  >
+                    {isReverting ? (
+                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-2.5 h-2.5" />
+                    )}
+                    Discard
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
+
   return (
     <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-      <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+      <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-xs font-bold text-slate-800 dark:text-slate-100">Page {page.page}</span>
           {statusBadge}
+          {hasAnyAction && page.status === 'modified' && discardableRegions.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowRegionsList((v) => !v)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+              title="List visual regions on this page to inspect, stage, or discard individually"
+            >
+              <Layers className="w-3 h-3 text-indigo-500" />
+              Regions ({discardableRegions.length})
+              {showRegionsList ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+          )}
         </div>
-        {viewMode === 'inline' && !useSlider && page.has_changes && (
-          <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" />
-              Removed ({baseLabel})
+        <div className="flex flex-wrap items-center gap-2.5">
+          {viewMode === 'inline' && !useSlider && page.has_changes && (
+            <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" />
+                Removed ({baseLabel})
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" />
+                Added ({compareLabel})
+              </span>
+            </div>
+          )}
+          {stageActionMode && page.has_changes && page.page_revert_target && onStageAction && (
+            <button
+              type="button"
+              onClick={() => onStageAction(pageStageKey, page.page_revert_target!)}
+              disabled={revertingKey !== null}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border disabled:opacity-50 transition shadow-sm ${
+                stageActionMode === 'unstage'
+                  ? 'border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60'
+                  : 'border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/60'
+              }`}
+              title={stageActionMode === 'unstage' ? `Unstage Page ${page.page}` : `Stage Page ${page.page}`}
+            >
+              {revertingKey === pageStageKey ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : stageActionMode === 'unstage' ? (
+                <Minus className="w-3 h-3" />
+              ) : (
+                <Plus className="w-3 h-3" />
+              )}
+              {stageActionMode === 'unstage' ? 'Unstage Page' : 'Stage Page'}
+            </button>
+          )}
+          {canRevert && page.has_changes && page.page_revert_target && onRevert && (
+            <button
+              type="button"
+              onClick={() => onRevert(pageRevKey, page.page_revert_target!)}
+              disabled={revertingKey !== null}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition shadow-sm"
+              title={`${pageDiscardLabel} (Page ${page.page}) back to ${baseLabel}`}
+            >
+              {revertingKey === pageRevKey ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RotateCcw className="w-3 h-3" />
+              )}
+              {pageDiscardLabel}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Expandable Visual Region List (always available via Regions toggle, and shown in Wipe Slider mode) */}
+      {hasAnyAction &&
+        page.status === 'modified' &&
+        discardableRegions.length > 0 &&
+        (showRegionsList || (viewMode === 'inline' && useSlider)) && (
+          <div className="px-4 py-2.5 bg-slate-50/70 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1">
+              Visual regions:
             </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" />
-              Added ({compareLabel})
-            </span>
+            {discardableRegions.map((region) => {
+              const regKey = `visual-region-${page.page}-${region.id}`
+              const regStageKey = `visual-region-stg-${page.page}-${region.id}`
+              const isReverting = revertingKey === regKey
+              const isStaging = revertingKey === regStageKey
+              const isHovered = hoveredRegionId === region.id
+              return (
+                <div
+                  key={region.id}
+                  onMouseEnter={() => setHoveredRegionId(region.id)}
+                  onMouseLeave={() => setHoveredRegionId((prev) => (prev === region.id ? null : prev))}
+                  className={`inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg border text-[11px] transition ${
+                    isHovered
+                      ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-300 dark:border-indigo-700 text-indigo-900 dark:text-indigo-100'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <span className="font-mono text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                    #{region.index + 1}
+                  </span>
+                  <span className="max-w-[240px] truncate" title={region.label}>
+                    {region.label}
+                  </span>
+                  {stageActionMode && onStageAction && (
+                    <button
+                      type="button"
+                      onClick={() => region.revert_target && onStageAction(regStageKey, region.revert_target)}
+                      disabled={revertingKey !== null}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 transition ${
+                        stageActionMode === 'unstage'
+                          ? 'bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800 hover:bg-amber-600 hover:text-white'
+                          : 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-600 hover:text-white'
+                      }`}
+                      title={
+                        stageActionMode === 'unstage'
+                          ? `Unstage "${region.label}"`
+                          : `Stage "${region.label}"`
+                      }
+                    >
+                      {isStaging ? (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      ) : stageActionMode === 'unstage' ? (
+                        <Minus className="w-2.5 h-2.5" />
+                      ) : (
+                        <Plus className="w-2.5 h-2.5" />
+                      )}
+                      {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                    </button>
+                  )}
+                  {canRevert && onRevert && (
+                    <button
+                      type="button"
+                      onClick={() => region.revert_target && onRevert(regKey, region.revert_target)}
+                      disabled={revertingKey !== null}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-600 hover:text-white dark:hover:bg-rose-600 disabled:opacity-50 transition"
+                      title={`Discard "${region.label}" back to ${baseLabel}`}
+                    >
+                      {isReverting ? (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-2.5 h-2.5" />
+                      )}
+                      Discard
+                    </button>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
-      </div>
 
       {viewMode === 'side-by-side' ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
@@ -541,13 +871,15 @@ function VisualPageCard({
                   : 'border-slate-200 dark:border-slate-700'
               } ${baseZoom > 100 ? 'cursor-grab active:cursor-grabbing' : ''}`}
             >
-              <img
-                src={showHighlights ? page.urls.base_diff : page.urls.base_clean}
-                alt={`Base page ${page.page}`}
-                style={makeImgStyle(baseZoom)}
-                draggable={false}
-                className="block select-none"
-              />
+              <div className="relative" style={makeImgStyle(baseZoom)}>
+                <img
+                  src={showHighlights ? page.urls.base_diff : page.urls.base_clean}
+                  alt={`Base page ${page.page}`}
+                  draggable={false}
+                  className="block w-full h-auto select-none"
+                />
+                {renderRegionOverlays(false)}
+              </div>
             </div>
           </div>
 
@@ -603,13 +935,15 @@ function VisualPageCard({
                   : 'border-slate-200 dark:border-slate-700'
               } ${compareZoom > 100 ? 'cursor-grab active:cursor-grabbing' : ''}`}
             >
-              <img
-                src={showHighlights ? page.urls.compare_diff : page.urls.compare_clean}
-                alt={`Compare page ${page.page}`}
-                style={makeImgStyle(compareZoom)}
-                draggable={false}
-                className="block select-none"
-              />
+              <div className="relative" style={makeImgStyle(compareZoom)}>
+                <img
+                  src={showHighlights ? page.urls.compare_diff : page.urls.compare_clean}
+                  alt={`Compare page ${page.page}`}
+                  draggable={false}
+                  className="block w-full h-auto select-none"
+                />
+                {renderRegionOverlays(true)}
+              </div>
             </div>
           </div>
         </div>
@@ -676,17 +1010,22 @@ function VisualPageCard({
               compareZoom > 100 ? 'cursor-grab active:cursor-grabbing' : ''
             }`}
           >
-            <img
-              src={page.urls.inline_overlay}
-              alt={`Visual redline overlay page ${page.page}`}
-              draggable={false}
+            <div
+              className="relative"
               style={
                 compareZoom === 100
                   ? { width: '100%', maxWidth: '980px', margin: '0 auto' }
                   : { width: `${compareZoom}%`, maxWidth: 'none' }
               }
-              className="block select-none"
-            />
+            >
+              <img
+                src={page.urls.inline_overlay}
+                alt={`Visual redline overlay page ${page.page}`}
+                draggable={false}
+                className="block w-full h-auto select-none"
+              />
+              {renderRegionOverlays(true)}
+            </div>
           </div>
         </div>
       )}

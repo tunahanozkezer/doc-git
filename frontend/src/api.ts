@@ -11,6 +11,7 @@ import type {
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
     ...options,
   })
@@ -68,10 +69,15 @@ export const api = {
       body: JSON.stringify({ overwrite }),
     }),
 
-  getCommits: (file?: string, limit = 50) => {
-    const params = new URLSearchParams({ limit: String(limit) })
+  getCommits: (file?: string, limit = 80, allBranches = true) => {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      all_branches: allBranches ? 'true' : 'false',
+    })
     if (file) params.set('file', file)
-    return request<{ commits: CommitInfo[] }>(`/api/commits?${params.toString()}`)
+    return request<{ commits: CommitInfo[]; head_hash?: string | null; is_detached?: boolean }>(
+      `/api/commits?${params.toString()}`
+    )
   },
 
   getDiff: (path: string, base: string, compare: string) => {
@@ -79,7 +85,7 @@ export const api = {
     return request<DiffPayload>(`/api/diff?${params.toString()}`)
   },
 
-  getVisualDiff: (path: string, base: string, compare: string, dpi = 140) => {
+  getVisualDiff: (path: string, base: string, compare: string, dpi = 120) => {
     const params = new URLSearchParams({ path, base, compare, dpi: String(dpi) })
     return request<VisualDiffPayload>(`/api/visual/diff?${params.toString()}`)
   },
@@ -131,6 +137,24 @@ export const api = {
       body: JSON.stringify({ path, base, target }),
     }),
 
+  stageChange: (path: string, target: RevertTarget) =>
+    request<{
+      staged: { path: string; summary: string; size_bytes: number }
+      repo: RepoStatus
+    }>('/api/stage-change', {
+      method: 'POST',
+      body: JSON.stringify({ path, target }),
+    }),
+
+  unstageChange: (path: string, target: RevertTarget) =>
+    request<{
+      unstaged: { path: string; summary: string; size_bytes: number }
+      repo: RepoStatus
+    }>('/api/unstage-change', {
+      method: 'POST',
+      body: JSON.stringify({ path, target }),
+    }),
+
   upload: (files: FileList | File[], subdir = '') => {
     const fd = new FormData()
     Array.from(files).forEach((f) => fd.append('files', f))
@@ -153,9 +177,21 @@ export const api = {
     }),
 
   checkoutBranch: (name: string) =>
-    request<{ branch: { branch: string }; repo: RepoStatus }>('/api/branches/checkout', {
+    request<{ branch: { branch: string; head_hash?: string | null; is_detached?: boolean }; repo: RepoStatus }>(
+      '/api/branches/checkout',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      }
+    ),
+
+  checkoutRef: (target: string) =>
+    request<{
+      checkout: { target: string; branch: string; head_hash?: string | null; is_detached?: boolean }
+      repo: RepoStatus
+    }>('/api/checkout', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ target }),
     }),
 
   addRemote: (name: string, url: string) =>
@@ -218,6 +254,12 @@ export const api = {
         force: options?.force ?? false,
         force_with_lease: options?.forceWithLease ?? false,
       }),
+    }),
+
+  pickFolder: (initialDir?: string) =>
+    request<{ path: string | null; cancelled: boolean }>('/api/system/pick-folder', {
+      method: 'POST',
+      body: JSON.stringify({ initial_dir: initialDir || null }),
     }),
 
   saveGroups: (groups: DocumentGroup[]) =>

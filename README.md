@@ -101,6 +101,39 @@ docgit ui --repo ./demo-workspace/launch-docs
 
 Open **http://127.0.0.1:8877** in your browser (override the port anytime with `--port 9090`).
 
+### 4. Build Standalone Desktop Apps & OS Setup Installers
+
+Package DocGit as a standalone, low-resource desktop application and native installer for **Windows**, **macOS**, and **Linux** (no Python or Node.js required on the target machine):
+
+```powershell
+# Install PyInstaller + pywebview + Pillow once
+.\.venv\Scripts\python.exe -m pip install -e ".[packaging]"
+
+# Windows only: install Inno Setup 6 once to compile Setup.exe
+winget install --id JRSoftware.InnoSetup --exact
+
+# Unified cross-platform release builder (Windows / macOS / Linux -> dist/release/)
+.\.venv\Scripts\python.exe build_release.py
+
+# Windows-only helper flags:
+.\.venv\Scripts\python.exe build_windows.py                  # Full Windows build + Setup.exe
+.\.venv\Scripts\python.exe build_windows.py --skip-app       # Rebuild Setup.exe from existing dist\DocGit
+.\.venv\Scripts\python.exe build_windows.py --skip-installer # Portable dist\DocGit\DocGit.exe only
+```
+
+#### Automated Multi-OS Releases (GitHub Actions)
+
+Prebuilt setups for **Windows** (`.exe` + portable `.zip`), **macOS Apple Silicon & Intel** (`.dmg`), and **Linux** (`.deb` + universal `.tar.gz` with `install.sh`) are built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) and attached to **GitHub Releases** whenever a version tag is pushed:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+- Opens in a **native OS desktop window** (Windows Edge WebView2, macOS WKWebView, Linux GTK/Qt WebView with Chromium App-mode fallback — no bundled Electron/Chromium bloat).
+- Automatically stops the local server when you close the window (zero idle background RAM/CPU).
+- Uses **streaming page-by-page visual rendering** with MuPDF cache trimming, bounded LRU temp disk cache (200 MB cap), single-instance protection, and native OS folder browsing.
+
 ---
 
 ## CLI Command Reference

@@ -81,6 +81,7 @@ class DocGitRepo:
         check: bool = True,
         binary: bool = False,
         cwd: Path | None = None,
+        input_bytes: bytes | None = None,
     ) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -91,7 +92,9 @@ class DocGitRepo:
             cmd,
             cwd=str(cwd or self.root),
             capture_output=True,
+            input=input_bytes,
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if check and proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -163,9 +166,13 @@ class DocGitRepo:
 
     def _configure_git_textconv(self) -> None:
         """Configure Git's diff.docgit.textconv and .gitattributes for CLI git diff support."""
-        python_exe = sys.executable.replace("\\", "/")
+        exe_path = sys.executable.replace("\\", "/")
+        if getattr(sys, "frozen", False):
+            textconv_cmd = f'"{exe_path}" --textconv'
+        else:
+            textconv_cmd = f'"{exe_path}" -m docgit.textconv'
         self._run_git(
-            ["config", "diff.docgit.textconv", f'"{python_exe}" -m docgit.textconv'],
+            ["config", "diff.docgit.textconv", textconv_cmd],
             check=False,
         )
         self._run_git(["config", "diff.docgit.cachetextconv", "true"], check=False)
@@ -235,6 +242,18 @@ class DocGitRepo:
         proc = self._run_git(["rev-parse", "--verify", "HEAD"], check=False)
         return proc.returncode == 0
 
+    def get_head_hash(self) -> str | None:
+        if not self.has_commits():
+            return None
+        sha = self._git_text(["rev-parse", "HEAD"], check=False).strip()
+        return sha or None
+
+    def is_detached_head(self) -> bool:
+        if not self.has_commits():
+            return False
+        sym = self._git_text(["symbolic-ref", "--short", "HEAD"], check=False).strip()
+        return not bool(sym)
+
     def get_current_branch(self) -> str:
         if not self.is_git_repo:
             return ""
@@ -295,10 +314,13 @@ class DocGitRepo:
         # Keep .git/info/exclude updated so Office ~$* temp files are never staged or tracked
         exclude_path = self.root / ".git" / "info" / "exclude"
         if exclude_path.parent.exists():
-            existing_ex = exclude_path.read_text(encoding="utf-8", errors="replace") if exclude_path.exists() else ""
-            if GITIGNORE_MARKER not in existing_ex:
-                block = "\n".join([GITIGNORE_MARKER] + DOCGIT_IGNORE_PATTERNS)
-                exclude_path.write_text((existing_ex.rstrip() + "\n\n" + block + "\n").lstrip("\n"), encoding="utf-8")
+            try:
+                existing_ex = exclude_path.read_text(encoding="utf-8", errors="replace") if exclude_path.exists() else ""
+                if GITIGNORE_MARKER not in existing_ex:
+                    block = "\n".join([GITIGNORE_MARKER] + DOCGIT_IGNORE_PATTERNS)
+                    exclude_path.write_text((existing_ex.rstrip() + "\n\n" + block + "\n").lstrip("\n"), encoding="utf-8")
+            except OSError:
+                pass
 
         # Parse git status --porcelain=v1 -uall
         raw_status = self._git_text(["status", "--porcelain=v1", "-uall"])
@@ -335,6 +357,26 @@ class DocGitRepo:
             else:
                 code = "modified"
 
+            if not staged:
+                staged_status: str | None = None
+            elif x == "A":
+                staged_status = "added"
+            elif x == "D":
+                staged_status = "deleted"
+            elif x == "R":
+                staged_status = "renamed"
+            else:
+                staged_status = "modified"
+
+            if not unstaged:
+                unstaged_status: str | None = None
+            elif x == "?" and y == "?":
+                unstaged_status = "untracked"
+            elif y == "D":
+                unstaged_status = "deleted"
+            else:
+                unstaged_status = "modified"
+
             item = {
                 "path": rel_path,
                 "name": Path(rel_path).name,
@@ -344,6 +386,8 @@ class DocGitRepo:
                 "index_status": x,
                 "worktree_status": y,
                 "status": code,
+                "staged_status": staged_status,
+                "unstaged_status": unstaged_status,
                 "staged": staged,
                 "unstaged": unstaged,
                 "size_bytes": size_bytes,
@@ -383,6 +427,8 @@ class DocGitRepo:
             "path": str(self.root),
             "name": self.root.name,
             "branch": branch,
+            "head_hash": self.get_head_hash(),
+            "is_detached": self.is_detached_head(),
             "has_commits": has_commits,
             "upstream": upstream_info["upstream"],
             "ahead": upstream_info["ahead"],
@@ -418,6 +464,31 @@ class DocGitRepo:
         else:
             safe = [self._safe_rel_path(p) for p in paths]
             self._run_git(["reset", "HEAD", "--"] + safe)
+
+    def stage_bytes(self, rel_path: str, data: bytes) -> str:
+        """Write arbitrary blob bytes directly into the Git staging index for ``rel_path``."""
+        safe = self._safe_rel_path(rel_path)
+        mode = "100644"
+        ls_proc = self._run_git(["ls-files", "-s", "--", safe], check=False)
+        if ls_proc.returncode == 0:
+            ls_line = ls_proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+            if ls_line:
+                parts = ls_line[0].split()
+                if parts and parts[0] in ("100644", "100755"):
+                    mode = parts[0]
+
+        hash_proc = self._run_git(["hash-object", "-w", "--stdin"], input_bytes=data)
+        blob_sha = hash_proc.stdout.decode("utf-8", errors="replace").strip()
+        if not blob_sha:
+            raise GitError(f"Failed to store staged object for {safe}")
+        self._run_git(["update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{safe}"])
+        self._run_git(["update-index", "-q", "--refresh"], check=False)
+        return blob_sha
+
+    def remove_from_index(self, rel_path: str) -> None:
+        """Remove ``rel_path`` from the Git index without deleting the working-tree file."""
+        safe = self._safe_rel_path(rel_path)
+        self._run_git(["rm", "--cached", "--ignore-unmatch", "--", safe], check=False)
 
     def commit(self, message: str = "", stage_all: bool = False, amend: bool = False) -> dict[str, Any]:
         msg = (message or "").strip()
@@ -510,39 +581,41 @@ class DocGitRepo:
     # Commit History & Changed Files per Commit
     # ------------------------------------------------------------------
 
-    def get_log(self, file_path: str | None = None, limit: int = 50, ref: str | None = None) -> list[dict[str, Any]]:
+    def get_log(
+        self,
+        file_path: str | None = None,
+        limit: int = 50,
+        ref: str | None = None,
+        all_branches: bool = False,
+    ) -> list[dict[str, Any]]:
         if not self.has_commits():
             return []
-        sep = "\x1f"
-        rec_sep = "\x1e"
-        fmt = f"%H{sep}%h{sep}%an{sep}%ae{sep}%aI{sep}%s{sep}%D{sep}%P{rec_sep}"
-        args = ["log", f"-n{limit}", f"--format={fmt}", "--name-status"]
-        if ref:
-            args.append(ref)
-        if file_path:
-            args.extend(["--", self._safe_rel_path(file_path)])
-        raw = self._git_text(args, check=False)
-        if not raw.strip():
-            return []
-
-        commits: list[dict[str, Any]] = []
-        chunks = raw.split(rec_sep)
-        # Format outputs: header + rec_sep + \n + name-status lines + \n + next header
-        # Let's parse reliably by splitting on a custom commit start marker instead.
-        return self._parse_log_reliably(file_path=file_path, limit=limit, ref=ref)
+        return self._parse_log_reliably(
+            file_path=file_path,
+            limit=limit,
+            ref=ref,
+            all_branches=all_branches,
+        )
 
     def _parse_log_reliably(
-        self, file_path: str | None = None, limit: int = 50, ref: str | None = None
+        self,
+        file_path: str | None = None,
+        limit: int = 50,
+        ref: str | None = None,
+        all_branches: bool = False,
     ) -> list[dict[str, Any]]:
         start_marker = "<<<DOCGIT_COMMIT>>>"
         sep = "\x1f"
         fmt = f"{start_marker}%H{sep}%h{sep}%an{sep}%ae{sep}%aI{sep}%s{sep}%D{sep}%P"
-        args = ["log", f"-n{limit}", f"--format={fmt}", "--name-status"]
+        args = ["log", f"-n{limit}", "--date-order", f"--format={fmt}", "--name-status"]
         if ref:
             args.append(ref)
+        elif all_branches:
+            args.extend(["--all", "HEAD"])
         if file_path:
             args.extend(["--", self._safe_rel_path(file_path)])
         raw = self._git_text(args, check=False)
+        head_hash = self.get_head_hash()
         commits: list[dict[str, Any]] = []
 
         for block in raw.split(start_marker):
@@ -586,6 +659,7 @@ class DocGitRepo:
                     "refs": refs,
                     "parents": parents,
                     "parent": parents[0] if parents else None,
+                    "is_head": bool(head_hash and full_hash == head_hash),
                     "files": changed_files,
                 }
             )
@@ -626,8 +700,27 @@ class DocGitRepo:
 
     def checkout_branch(self, name: str) -> dict[str, Any]:
         name = name.strip()
+        if not name or name.startswith("-"):
+            raise ValueError("Invalid branch name.")
         self._run_git(["checkout", name])
-        return {"branch": self.get_current_branch()}
+        return {
+            "branch": self.get_current_branch(),
+            "head_hash": self.get_head_hash(),
+            "is_detached": self.is_detached_head(),
+        }
+
+    def checkout_ref(self, target: str) -> dict[str, Any]:
+        """Checkout a commit hash, branch name, or tag safely."""
+        clean = target.strip()
+        if not clean or clean.startswith("-"):
+            raise ValueError("Invalid checkout target.")
+        self._run_git(["checkout", clean])
+        return {
+            "target": clean,
+            "branch": self.get_current_branch(),
+            "head_hash": self.get_head_hash(),
+            "is_detached": self.is_detached_head(),
+        }
 
     # ------------------------------------------------------------------
     # Remotes, Push, Fetch, Pull

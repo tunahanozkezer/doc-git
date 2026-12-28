@@ -442,6 +442,7 @@ def compute_rich_html_diff(
         inline_html: str,
         revert_target: dict[str, Any] | None = None,
         table_diff: dict[str, Any] | None = None,
+        word_spans: dict[str, Any] | None = None,
     ):
         item: dict[str, Any] = {
             "index": len(diff_blocks),
@@ -454,10 +455,13 @@ def compute_rich_html_diff(
         }
         if table_diff is not None:
             item["table_diff"] = table_diff
+        if word_spans is not None:
+            item["word_spans"] = word_spans
         diff_blocks.append(item)
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         next_comp_body_idx = new_blocks[j2].body_index if j2 < len(new_blocks) else None
+        next_base_body_idx = old_blocks[i2].body_index if i2 < len(old_blocks) else None
         if tag == "equal":
             for k in range(i2 - i1):
                 b = new_blocks[j1 + k]
@@ -482,6 +486,7 @@ def compute_rich_html_diff(
                     "kind": "docx_block",
                     "action": "add",
                     "compare_body_index": b.body_index,
+                    "insert_before_base_body_index": next_base_body_idx,
                     "block_kind": b.kind,
                 }
                 push_block("add", b.kind, "", wrapped, wrapped, revert_target=rev)
@@ -513,7 +518,15 @@ def compute_rich_html_diff(
                     lh = _wrap_block_text(ob, _render_spans_html(ls, "left"))
                     rh = _wrap_block_text(nb, _render_spans_html(rs, "right"))
                     ih = _wrap_block_text(nb, _render_spans_html(ms, "inline"))
-                    push_block("modified", nb.kind, lh, rh, ih, revert_target=rev)
+                    ws_meta = {
+                        "tag": nb.meta.get("tag", "p"),
+                        "level": nb.meta.get("level"),
+                        "bullet": bool(nb.meta.get("bullet")),
+                        "left_spans": ls,
+                        "right_spans": rs,
+                        "inline_spans": ms,
+                    }
+                    push_block("modified", nb.kind, lh, rh, ih, revert_target=rev, word_spans=ws_meta)
                 else:
                     lh = f'<div class="dg-block-del">{ob.html_clean}</div>'
                     rh = f'<div class="dg-block-add">{nb.html_clean}</div>'
@@ -536,6 +549,7 @@ def compute_rich_html_diff(
                     "kind": "docx_block",
                     "action": "add",
                     "compare_body_index": nb.body_index,
+                    "insert_before_base_body_index": next_base_body_idx,
                     "block_kind": nb.kind,
                 }
                 push_block("add", nb.kind, "", wrapped, wrapped, revert_target=rev)

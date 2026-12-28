@@ -1,0 +1,212 @@
+name: Build & Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v0.1.0; leave empty to use version from docgit/__init__.py)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Run Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Configure Git identity for tests
+        run: |
+          git config --global user.name "DocGit CI"
+          git config --global user.email "ci@docgit.local"
+          git config --global init.defaultBranch main
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: python -m pytest -v
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: macos-arm64
+            os: macos-latest
+          - name: macos-x64
+            os: macos-15-intel
+          - name: linux-x64
+            os: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+          else
+            RAW_TAG="v$(python -c 'from build_windows import read_app_version; print(read_app_version())')"
+          fi
+          CLEAN_VERSION="${RAW_TAG#v}"
+          echo "version=${CLEAN_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Building DocGit version ${CLEAN_VERSION} (${RAW_TAG})"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Python & packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[packaging]"
+
+      - name: Ensure Inno Setup 6 is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Found Inno Setup compiler: $iscc"
+          }
+
+      - name: Build frontend, standalone app, and OS setup installer
+        run: python build_release.py --version "${{ steps.version.outputs.version }}"
+
+      - name: Smoke-test packaged binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            BIN="dist/DocGit.app/Contents/MacOS/DocGit"
+          else
+            BIN="dist/DocGit/DocGit"
+          fi
+          "${BIN}" --textconv LICENSE | head -n 3
+
+      - name: Smoke-test packaged binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:TEMP 'docgit-smoke.txt'
+          $p = Start-Process -FilePath 'dist\DocGit\DocGit.exe' -ArgumentList '--textconv','LICENSE' -Wait -PassThru -RedirectStandardOutput $out
+          if ($p.ExitCode -ne 0) { throw "DocGit.exe --textconv failed with exit code $($p.ExitCode)" }
+          Get-Content $out -TotalCount 3
+
+      - name: Upload OS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v$(python -c 'from build_windows import read_app_version; print(read_app_version())')"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download all OS setup artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: DocGit ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ## DocGit ${{ steps.meta.outputs.tag }} Installers
+
+            Download the setup package for your operating system below (no Python or Node.js required):
+
+            | Platform | Architecture | Package | How to Install |
+            |---|---|---|---|
+            | **Windows** | x64 | `DocGit-Setup-${{ steps.meta.outputs.version }}-windows-x64.exe` | Run the setup wizard (per-user or all-users) |
+            | **Windows (Portable)** | x64 | `DocGit-${{ steps.meta.outputs.version }}-windows-x64-portable.zip` | Extract and run `DocGit.exe` |
+            | **macOS** | Apple Silicon (`arm64`) | `DocGit-${{ steps.meta.outputs.version }}-macos-arm64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
+            | **macOS** | Intel (`x64`) | `DocGit-${{ steps.meta.outputs.version }}-macos-x64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
+            | **Linux (Debian / Ubuntu)** | x64 (`amd64`) | `DocGit-${{ steps.meta.outputs.version }}-linux-x64.deb` | `sudo apt install ./DocGit-${{ steps.meta.outputs.version }}-linux-x64.deb` |
+            | **Linux (Universal)** | x64 | `DocGit-${{ steps.meta.outputs.version }}-linux-x64.tar.gz` | Extract and run `./install.sh` |
+
+            > **Note (macOS unsigned build):** If macOS Gatekeeper warns that the app is from an unidentified developer, right-click **DocGit.app** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/DocGit.app`).
+            >
+            > **Optional:** Install **LibreOffice** (or Microsoft Office on Windows) for pixel-perfect visual page rendering of `.docx`, `.xlsx`, and `.pptx` files. PDF visual diffs, `.docx` formatted HTML diffs, and `.xlsx` spreadsheet grid diffs work out of the box.

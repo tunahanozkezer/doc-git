@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
-import { FolderOpen, GitBranch, Loader2, Sparkles, X } from 'lucide-react'
+import { FolderOpen, FolderSearch, GitBranch, Loader2, Sparkles, X } from 'lucide-react'
+import { api } from '../api'
 
 interface RepoModalProps {
   currentPath: string
@@ -23,7 +24,25 @@ export function RepoModal({
   const [cloneUrl, setCloneUrl] = useState('')
   const [cloneTarget, setCloneTarget] = useState('')
   const [busy, setBusy] = useState(false)
+  const [picking, setPicking] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+
+  const handleBrowse = async (target: 'open' | 'clone') => {
+    setPicking(true)
+    setErr(null)
+    try {
+      const initial = target === 'open' ? pathInput : cloneTarget || currentPath
+      const res = await api.pickFolder(initial)
+      if (res.path) {
+        if (target === 'open') setPathInput(res.path)
+        else setCloneTarget(res.path)
+      }
+    } catch {
+      // Non-Windows or picker unavailable: user can still type path manually
+    } finally {
+      setPicking(false)
+    }
+  }
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true)
@@ -98,13 +117,25 @@ export function RepoModal({
               </label>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Local Folder Path (existing or new folder)
-                <input
-                  type="text"
-                  value={pathInput}
-                  onChange={(e) => setPathInput(e.target.value)}
-                  placeholder="C:\Documents\MyProjectDocs"
-                  className="mt-1 w-full text-xs font-mono px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-                />
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={pathInput}
+                    onChange={(e) => setPathInput(e.target.value)}
+                    placeholder="C:\Documents\MyProjectDocs"
+                    className="flex-1 text-xs font-mono px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleBrowse('open')}
+                    disabled={picking || busy}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition shrink-0"
+                    title="Browse for folder"
+                  >
+                    {picking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderSearch className="w-3.5 h-3.5" />}
+                    Browse…
+                  </button>
+                </div>
               </label>
               <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
                 <input
@@ -140,13 +171,25 @@ export function RepoModal({
               </label>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Destination Folder Path
-                <input
-                  type="text"
-                  value={cloneTarget}
-                  onChange={(e) => setCloneTarget(e.target.value)}
-                  placeholder="C:\Projeler\team-docs"
-                  className="mt-1 w-full text-xs font-mono px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-                />
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={cloneTarget}
+                    onChange={(e) => setCloneTarget(e.target.value)}
+                    placeholder="C:\Projeler\team-docs"
+                    className="flex-1 text-xs font-mono px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleBrowse('clone')}
+                    disabled={picking || busy}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition shrink-0"
+                    title="Browse for destination folder"
+                  >
+                    {picking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderSearch className="w-3.5 h-3.5" />}
+                    Browse…
+                  </button>
+                </div>
               </label>
               <button
                 disabled={busy || !cloneUrl.trim() || !cloneTarget.trim()}

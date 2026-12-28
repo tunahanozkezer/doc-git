@@ -7,6 +7,25 @@
   body,
   #root {
     height: 100%;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+
+  input,
+  textarea,
+  [contenteditable='true'],
+  pre,
+  code,
+  .select-text,
+  .dg-rich {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  img {
+    -webkit-user-drag: none;
   }
 }
 

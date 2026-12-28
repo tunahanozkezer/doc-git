@@ -40,6 +40,8 @@ class ProjectRegistry:
 
     def __init__(self, registry_file: Path | None = None):
         self.file = registry_file or REGISTRY_FILE
+        self._status_cache: dict[str, tuple[float, bool, str, int]] = {}
+        self._cache_ttl_sec = 8.0
 
     def _load_raw(self) -> list[dict[str, Any]]:
         if not self.file.exists():
@@ -52,11 +54,14 @@ class ProjectRegistry:
             return []
 
     def _save_raw(self, projects: list[dict[str, Any]]) -> None:
-        self.file.parent.mkdir(parents=True, exist_ok=True)
-        self.file.write_text(
-            json.dumps({"version": 1, "projects": projects}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        try:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.file.write_text(
+                json.dumps({"version": 1, "projects": projects}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     def register(self, path: str | Path, name: str | None = None) -> dict[str, Any]:
         resolved = Path(path).expanduser().resolve()
@@ -105,26 +110,34 @@ class ProjectRegistry:
         projects = self._load_raw()
         projects.sort(key=lambda p: p.get("last_opened", 0), reverse=True)
 
+        now = time.monotonic()
         enriched: list[dict[str, Any]] = []
         for p in projects:
             p_path = Path(p.get("path", ""))
             exists = p_path.exists() and p_path.is_dir()
+            is_active = str(p_path.resolve()).lower() == active_norm if exists else False
             is_git = False
             branch = ""
             changes_count = 0
             if exists:
-                repo = DocGitRepo(p_path)
-                is_git = repo.is_git_repo
-                if is_git:
-                    branch = repo.get_current_branch()
-                    raw = repo._git_text(["status", "--porcelain=v1", "-uall"], check=False)
-                    changes_count = sum(
-                        1
-                        for line in raw.splitlines()
-                        if len(line) >= 4
-                        and line[3:].strip().strip('"') not in (".gitattributes", ".gitignore", ".docgit.json")
-                        and not is_temp_lock_file(line[3:].strip().strip('"'))
-                    )
+                cache_key = str(p_path.resolve()).lower()
+                cached = self._status_cache.get(cache_key)
+                if not is_active and cached is not None and (now - cached[0]) < self._cache_ttl_sec:
+                    _, is_git, branch, changes_count = cached
+                else:
+                    repo = DocGitRepo(p_path)
+                    is_git = repo.is_git_repo
+                    if is_git:
+                        branch = repo.get_current_branch()
+                        raw = repo._git_text(["status", "--porcelain=v1", "-uall"], check=False)
+                        changes_count = sum(
+                            1
+                            for line in raw.splitlines()
+                            if len(line) >= 4
+                            and line[3:].strip().strip('"') not in (".gitattributes", ".gitignore", ".docgit.json")
+                            and not is_temp_lock_file(line[3:].strip().strip('"'))
+                        )
+                    self._status_cache[cache_key] = (now, is_git, branch, changes_count)
 
             enriched.append(
                 {
@@ -137,7 +150,7 @@ class ProjectRegistry:
                     "is_git_repo": is_git,
                     "branch": branch,
                     "changes_count": changes_count,
-                    "active": str(p_path.resolve()).lower() == active_norm if exists else False,
+                    "active": is_active,
                 }
             )
         return enriched

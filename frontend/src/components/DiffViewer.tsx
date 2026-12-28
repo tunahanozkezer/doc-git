@@ -6,6 +6,8 @@ import {
   Download,
   Filter,
   Loader2,
+  Minus,
+  Plus,
   RotateCcw,
   Rows3,
   Search,
@@ -33,6 +35,7 @@ import type {
 } from '../types'
 import { FileCategoryIcon, formatBytes } from './FileBadge'
 import { VisualDiffPane } from './VisualDiffPane'
+import type { ConfirmOptions } from './ConfirmModal'
 
 interface DiffViewerProps {
   filePath: string
@@ -44,7 +47,12 @@ interface DiffViewerProps {
   onChangeRefs: (base: string, compare: string) => void
   onRestoreVersion: (path: string, ref: string) => Promise<void>
   onRevertChange: (path: string, base: string, target: RevertTarget) => Promise<void>
+  onStageChange?: (path: string, target: RevertTarget) => Promise<void>
+  onUnstageChange?: (path: string, target: RevertTarget) => Promise<void>
+  onConfirm: (options: ConfirmOptions) => Promise<boolean>
 }
+
+type StageActionMode = 'stage' | 'unstage' | null
 
 type ContentMode = 'visual' | 'formatted' | 'grid' | 'text'
 
@@ -63,37 +71,129 @@ const VISUAL_EXTENSIONS = new Set([
   '.rtf',
 ])
 
-function SpanList({ spans, mode }: { spans: TextSpan[]; mode: 'left' | 'right' | 'inline' }) {
+interface WordSpanActions {
+  stageMode: StageActionMode
+  canRevert: boolean
+  busy: boolean
+  activeOp: number | null
+  onSelectOp: (opIndex: number | null) => void
+  onStageWord: (opIndex: number) => void
+  onRevertWord: (opIndex: number) => void
+}
+
+function SpanList({
+  spans,
+  mode,
+  wordActions,
+}: {
+  spans: TextSpan[]
+  mode: 'left' | 'right' | 'inline'
+  wordActions?: WordSpanActions
+}) {
+  const interactive = Boolean(wordActions && (wordActions.stageMode || wordActions.canRevert))
+  const seenOpButtons = new Set<number>()
+
   return (
     <>
       {spans.map((sp, i) => {
         if (sp.kind === 'equal') {
           return <span key={i}>{sp.text}</span>
         }
-        if (sp.kind === 'del') {
-          return (
+        const opIdx = sp.op_index
+        const canActOnWord = interactive && typeof opIdx === 'number'
+        const isSelected = canActOnWord && wordActions?.activeOp === opIdx
+        const showInlinePopover = isSelected && !seenOpButtons.has(opIdx!)
+        if (showInlinePopover && typeof opIdx === 'number') {
+          seenOpButtons.add(opIdx)
+        }
+
+        const baseCls =
+          sp.kind === 'del'
+            ? mode === 'inline'
+              ? 'bg-rose-100 dark:bg-rose-950/80 text-rose-900 dark:text-rose-200 line-through decoration-rose-500 rounded px-0.5'
+              : 'bg-rose-200/90 dark:bg-rose-900/70 text-rose-950 dark:text-rose-100 rounded px-0.5 font-medium'
+            : mode === 'inline'
+              ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-950 dark:text-emerald-200 font-medium underline decoration-emerald-400 decoration-2 underline-offset-2 rounded px-0.5'
+              : 'bg-emerald-200/90 dark:bg-emerald-900/70 text-emerald-950 dark:text-emerald-100 rounded px-0.5 font-medium'
+
+        return (
+          <span key={i} className="inline">
             <span
-              key={i}
-              className={
-                mode === 'inline'
-                  ? 'bg-rose-100 dark:bg-rose-950/80 text-rose-900 dark:text-rose-200 line-through decoration-rose-500 rounded px-0.5'
-                  : 'bg-rose-200/90 dark:bg-rose-900/70 text-rose-950 dark:text-rose-100 rounded px-0.5 font-medium'
+              onClick={
+                canActOnWord
+                  ? (e) => {
+                      e.stopPropagation()
+                      wordActions!.onSelectOp(isSelected ? null : opIdx!)
+                    }
+                  : undefined
+              }
+              className={`${baseCls} ${
+                canActOnWord
+                  ? 'cursor-pointer hover:ring-2 hover:ring-indigo-400/80 transition'
+                  : ''
+              } ${isSelected ? 'ring-2 ring-indigo-500' : ''}`}
+              title={
+                canActOnWord
+                  ? wordActions?.stageMode === 'unstage'
+                    ? 'Click to unstage just this word'
+                    : 'Click to stage or revert just this word'
+                  : undefined
               }
             >
               {sp.text}
             </span>
-          )
-        }
-        return (
-          <span
-            key={i}
-            className={
-              mode === 'inline'
-                ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-950 dark:text-emerald-200 font-medium underline decoration-emerald-400 decoration-2 underline-offset-2 rounded px-0.5'
-                : 'bg-emerald-200/90 dark:bg-emerald-900/70 text-emerald-950 dark:text-emerald-100 rounded px-0.5 font-medium'
-            }
-          >
-            {sp.text}
+            {showInlinePopover && wordActions && typeof opIdx === 'number' && (
+              <span
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1 ml-1 px-1 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 shadow-md align-middle select-none"
+              >
+                {wordActions.stageMode === 'stage' && (
+                  <button
+                    type="button"
+                    disabled={wordActions.busy}
+                    onClick={() => {
+                      wordActions.onSelectOp(null)
+                      wordActions.onStageWord(opIdx)
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
+                    title="Stage only this word change"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                    Stage word
+                  </button>
+                )}
+                {wordActions.stageMode === 'unstage' && (
+                  <button
+                    type="button"
+                    disabled={wordActions.busy}
+                    onClick={() => {
+                      wordActions.onSelectOp(null)
+                      wordActions.onStageWord(opIdx)
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
+                    title="Unstage only this word change"
+                  >
+                    <Minus className="w-2.5 h-2.5" />
+                    Unstage word
+                  </button>
+                )}
+                {wordActions.canRevert && (
+                  <button
+                    type="button"
+                    disabled={wordActions.busy}
+                    onClick={() => {
+                      wordActions.onSelectOp(null)
+                      wordActions.onRevertWord(opIdx)
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                    title="Discard only this word change"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Revert
+                  </button>
+                )}
+              </span>
+            )}
           </span>
         )
       })}
@@ -111,6 +211,9 @@ export function DiffViewer({
   onChangeRefs,
   onRestoreVersion,
   onRevertChange,
+  onStageChange,
+  onUnstageChange,
+  onConfirm,
 }: DiffViewerProps) {
   const [diff, setDiff] = useState<DiffPayload | null>(null)
   const [loading, setLoading] = useState(false)
@@ -130,6 +233,7 @@ export function DiffViewer({
   const [activeSheet, setActiveSheet] = useState<string>('')
   const [restoring, setRestoring] = useState(false)
   const [revertingKey, setRevertingKey] = useState<string | null>(null)
+  const [activeWordSelection, setActiveWordSelection] = useState<{ row: number; op: number } | null>(null)
 
   const rowRefs = useRef<Record<number, HTMLElement | null>>({})
 
@@ -142,12 +246,16 @@ export function DiffViewer({
   const supportsFormattedHtml = ext === '.docx'
 
   const prevFileKeyRef = useRef<string>('')
+  const prevFilePathRef = useRef<string>('')
 
   useEffect(() => {
     let cancelled = false
     const fileKey = `${filePath}::${baseRef}::${compareRef}`
     const isSameSelection = prevFileKeyRef.current === fileKey
+    const isSameFile = prevFilePathRef.current === filePath
     prevFileKeyRef.current = fileKey
+    prevFilePathRef.current = filePath
+    setActiveWordSelection(null)
 
     if (!isSameSelection) {
       setLoading(true)
@@ -155,12 +263,14 @@ export function DiffViewer({
       setVisualError(null)
       setRichHtml(null)
 
-      if (VISUAL_EXTENSIONS.has(ext)) {
-        setContentMode('visual')
-      } else if (ext === '.csv' || ext === '.tsv') {
-        setContentMode('grid')
-      } else {
-        setContentMode('text')
+      if (!isSameFile) {
+        if (VISUAL_EXTENSIONS.has(ext)) {
+          setContentMode('visual')
+        } else if (ext === '.csv' || ext === '.tsv') {
+          setContentMode('grid')
+        } else {
+          setContentMode('text')
+        }
       }
     }
     setError(null)
@@ -292,7 +402,14 @@ export function DiffViewer({
   }
 
   const handleRestore = async (ref: string) => {
-    if (!confirm(`Restore "${filePath}" in your working tree to version "${ref}"?`)) return
+    const ok = await onConfirm({
+      title: 'Restore Previous Version',
+      message: `Restore "${filePath}" in your working folder to version "${ref}"?`,
+      detail: 'Your current uncommitted edits to this document will be replaced with the selected version.',
+      confirmLabel: 'Restore Version',
+      danger: true,
+    })
+    if (!ok) return
     setRestoring(true)
     try {
       await onRestoreVersion(filePath, ref)
@@ -301,18 +418,55 @@ export function DiffViewer({
     }
   }
 
-  const canPartialRevert = Boolean(
-    diff?.can_partial_revert &&
-      compareRef === 'WORKING' &&
-      baseRef !== 'WORKING' &&
-      diff?.compare_exists
-  )
+  const triggerDownload = (url: string) => {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = ''
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }
+
+  const isUnstagedView = compareRef === 'WORKING' && baseRef !== 'WORKING'
+  const isStagedView = compareRef === 'STAGED' && (baseRef === 'HEAD' || baseRef === 'EMPTY')
+  const supportsGranular = Boolean(diff?.can_partial_revert || visual?.can_visual_discard)
+  const hasCompareContent = Boolean(diff?.compare_exists || (visual?.compare_page_count ?? 0) > 0)
+  const isTextOrDelimited = diff?.category === 'text' || ext === '.csv' || ext === '.tsv'
+
+  const canPartialRevert = Boolean(supportsGranular && isUnstagedView && hasCompareContent)
+
+  const stageActionMode: StageActionMode = useMemo(() => {
+    if (!supportsGranular) return null
+    if (isUnstagedView && onStageChange && hasCompareContent) {
+      // Untracked binary Office/PDF files must be staged once as a whole before partial staging
+      if (baseRef === 'EMPTY' && !isTextOrDelimited) return null
+      return 'stage'
+    }
+    if (isStagedView && onUnstageChange && hasCompareContent) {
+      return 'unstage'
+    }
+    return null
+  }, [supportsGranular, isUnstagedView, isStagedView, onStageChange, onUnstageChange, hasCompareContent, baseRef, isTextOrDelimited])
 
   const handlePartialRevert = async (key: string, target: RevertTarget) => {
     if (!canPartialRevert || revertingKey) return
     setRevertingKey(key)
     try {
       await onRevertChange(filePath, baseRef, target)
+    } finally {
+      setRevertingKey(null)
+    }
+  }
+
+  const handleStageAction = async (key: string, target: RevertTarget) => {
+    if (!stageActionMode || revertingKey) return
+    setRevertingKey(key)
+    try {
+      if (stageActionMode === 'stage' && onStageChange) {
+        await onStageChange(filePath, target)
+      } else if (stageActionMode === 'unstage' && onUnstageChange) {
+        await onUnstageChange(filePath, target)
+      }
     } finally {
       setRevertingKey(null)
     }
@@ -367,24 +521,26 @@ export function DiffViewer({
               </button>
             )}
             {diff?.base_exists && (
-              <a
-                href={api.downloadUrl(filePath, baseRef)}
+              <button
+                type="button"
+                onClick={() => triggerDownload(api.downloadUrl(filePath, baseRef))}
                 className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
-                title={`Download Base (${baseRef})`}
+                title={`Save Base (${baseRef}) copy`}
               >
                 <Download className="w-3.5 h-3.5" />
                 Base
-              </a>
+              </button>
             )}
             {diff?.compare_exists && (
-              <a
-                href={api.downloadUrl(filePath, compareRef)}
+              <button
+                type="button"
+                onClick={() => triggerDownload(api.downloadUrl(filePath, compareRef))}
                 className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
-                title={`Download Compare (${compareRef})`}
+                title={`Save Compare (${compareRef}) copy`}
               >
                 <Download className="w-3.5 h-3.5" />
                 Compare
-              </a>
+              </button>
             )}
           </div>
         </div>
@@ -620,28 +776,26 @@ export function DiffViewer({
       <div className="flex-1 overflow-auto bg-white dark:bg-slate-900">
         {contentMode === 'visual' ? (
           <>
-            {canPartialRevert && !diff?.is_identical && (
-              <div className="px-5 py-2 bg-amber-50/90 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+            {canPartialRevert && ((visual?.changed_pages ?? 0) > 0 || !diff?.is_identical) && (
+              <div className="px-5 py-2 bg-rose-50/60 dark:bg-rose-950/20 border-b border-rose-200/70 dark:border-rose-900/50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200">
                 <span className="inline-flex items-center gap-1.5">
-                  <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  {hasSheetDiffs
-                    ? 'Need to revert specific cells or rows back to Base?'
-                    : supportsFormattedHtml
-                      ? 'Need to revert specific paragraphs, images, or table cells back to Base?'
-                      : 'Need to revert specific slide or document lines back to Base?'}
+                  <RotateCcw className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                  <span>
+                    Click <strong className="text-slate-900 dark:text-white">Discard</strong> on any highlighted visual region or{' '}
+                    <strong className="text-slate-900 dark:text-white">Discard Page</strong> to roll back changes to{' '}
+                    <code className="font-mono">{baseRef}</code>.
+                  </span>
                 </span>
-                <button
-                  onClick={() =>
-                    setContentMode(hasSheetDiffs ? 'grid' : supportsFormattedHtml ? 'formatted' : 'text')
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/50 transition"
-                >
-                  {hasSheetDiffs
-                    ? 'Switch to Sheet Grid'
-                    : supportsFormattedHtml
-                      ? 'Switch to Formatted View'
-                      : 'Switch to Text View'}
-                </button>
+                {(hasSheetDiffs || supportsFormattedHtml) && (
+                  <button
+                    onClick={() =>
+                      setContentMode(hasSheetDiffs ? 'grid' : 'formatted')
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-50 dark:hover:bg-slate-700 transition"
+                  >
+                    {hasSheetDiffs ? 'Open Sheet Grid' : 'Open Formatted View'}
+                  </button>
+                )}
               </div>
             )}
             <VisualDiffPane
@@ -652,6 +806,11 @@ export function DiffViewer({
               onlyChanges={onlyChanges}
               baseLabel={baseRef}
               compareLabel={compareRef}
+              canRevert={canPartialRevert}
+              stageActionMode={stageActionMode}
+              revertingKey={revertingKey}
+              onRevert={handlePartialRevert}
+              onStageAction={handleStageAction}
             />
           </>
         ) : contentMode === 'formatted' ? (
@@ -663,8 +822,10 @@ export function DiffViewer({
             baseLabel={baseRef}
             compareLabel={compareRef}
             canRevert={canPartialRevert}
+            stageActionMode={stageActionMode}
             revertingKey={revertingKey}
             onRevert={handlePartialRevert}
+            onStageAction={handleStageAction}
           />
         ) : (
           <>
@@ -694,20 +855,32 @@ export function DiffViewer({
                 baseLabel={baseRef}
                 compareLabel={compareRef}
                 canRevert={canPartialRevert}
+                stageActionMode={stageActionMode}
                 revertingKey={revertingKey}
                 onRevert={handlePartialRevert}
+                onStageAction={handleStageAction}
               />
             )}
 
             {!loading && !error && diff && contentMode === 'text' && (
               <>
-                {canPartialRevert && !diff.is_identical && (
+                {(canPartialRevert || stageActionMode) && !diff.is_identical && (
                   <div className="px-5 py-1.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    <RotateCcw className="w-3 h-3 text-rose-500" />
-                    <span>
-                      Click <strong className="text-slate-700 dark:text-slate-200">Revert</strong> on any changed line or block to roll back just that change to{' '}
-                      <code className="font-mono">{baseRef}</code>.
-                    </span>
+                    {stageActionMode === 'unstage' ? (
+                      <>
+                        <Minus className="w-3 h-3 text-amber-500" />
+                        <span>
+                          Click <strong className="text-slate-700 dark:text-slate-200">Unstage</strong> on any line, hunk, or click a highlighted word to unstage just that change.
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-3 h-3 text-emerald-500" />
+                        <span>
+                          Click <strong className="text-slate-700 dark:text-slate-200">Stage</strong> / <strong className="text-slate-700 dark:text-slate-200">Revert</strong> on any changed line or hunk{diff.category === 'text' ? ', or click any highlighted word to stage/revert just that word' : ''}.
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
                 {viewMode === 'side-by-side' ? (
@@ -731,7 +904,7 @@ export function DiffViewer({
                       </div>
                     </div>
 
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13px] leading-relaxed">
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13px] leading-relaxed select-text">
                       {filteredSideBySide.length === 0 ? (
                         <div className="p-10 text-center text-sm text-slate-400">
                           No matching lines to display.
@@ -756,12 +929,65 @@ export function DiffViewer({
                                   : ''
                           const rowRevKey = `text-sbs-${row.index}`
                           const hunkRevKey = `text-sbs-hunk-${row.index}`
+                          const rowStageKey = `text-sbs-stg-${row.index}`
+                          const hunkStageKey = `text-sbs-hunk-stg-${row.index}`
+                          const buildWordTarget = (opIndex: number): RevertTarget | null => {
+                            if (diff.category === 'text' && row.left_line !== null && row.right_line !== null) {
+                              return {
+                                kind: 'text_word',
+                                left_line: row.left_line,
+                                right_line: row.right_line,
+                                op_index: opIndex,
+                              }
+                            }
+                            if (
+                              row.revert_target?.kind === 'docx_block' &&
+                              row.revert_target.action === 'modified' &&
+                              typeof row.revert_target.base_body_index === 'number' &&
+                              typeof row.revert_target.compare_body_index === 'number'
+                            ) {
+                              return {
+                                kind: 'docx_word',
+                                base_body_index: row.revert_target.base_body_index,
+                                compare_body_index: row.revert_target.compare_body_index,
+                                op_indices: [opIndex],
+                                block_kind: row.revert_target.block_kind,
+                              }
+                            }
+                            return null
+                          }
+                          const canWordAct =
+                            row.status === 'modified' &&
+                            (stageActionMode || canPartialRevert) &&
+                            buildWordTarget(0) !== null
+                          const wordActions: WordSpanActions | undefined = canWordAct
+                            ? {
+                                stageMode: stageActionMode,
+                                canRevert: canPartialRevert,
+                                busy: revertingKey !== null,
+                                activeOp:
+                                  activeWordSelection?.row === row.index ? activeWordSelection.op : null,
+                                onSelectOp: (op) =>
+                                  setActiveWordSelection(op === null ? null : { row: row.index, op }),
+                                onStageWord: (opIndex) => {
+                                  const t = buildWordTarget(opIndex)
+                                  if (t) handleStageAction(`word-stg-${row.index}-${opIndex}`, t)
+                                },
+                                onRevertWord: (opIndex) => {
+                                  const t = buildWordTarget(opIndex)
+                                  if (t) handlePartialRevert(`word-rev-${row.index}-${opIndex}`, t)
+                                },
+                              }
+                            : undefined
 
                           return (
                             <div
                               key={row.index}
                               ref={(el) => {
                                 rowRefs.current[row.index] = el
+                              }}
+                              onClick={() => {
+                                if (activeWordSelection) setActiveWordSelection(null)
                               }}
                               className="group grid grid-cols-2"
                             >
@@ -771,7 +997,7 @@ export function DiffViewer({
                                 </span>
                                 <div className="px-3 py-1.5 whitespace-pre-wrap break-words flex-1 text-slate-800 dark:text-slate-200">
                                   {row.left_spans.length > 0 ? (
-                                    <SpanList spans={row.left_spans} mode="left" />
+                                    <SpanList spans={row.left_spans} mode="left" wordActions={wordActions} />
                                   ) : (
                                     <span className="text-slate-300 select-none"> </span>
                                   )}
@@ -784,45 +1010,89 @@ export function DiffViewer({
                                 </span>
                                 <div className="px-3 py-1.5 whitespace-pre-wrap break-words flex-1 text-slate-800 dark:text-slate-200">
                                   {row.right_spans.length > 0 ? (
-                                    <SpanList spans={row.right_spans} mode="right" />
+                                    <SpanList spans={row.right_spans} mode="right" wordActions={wordActions} />
                                   ) : (
                                     <span className="text-slate-300 select-none"> </span>
                                   )}
                                 </div>
-                                {canPartialRevert && row.status !== 'equal' && (row.revert_target || row.hunk_revert_target) && (
-                                  <div className="shrink-0 flex items-center gap-1 pr-2 py-1 opacity-75 group-hover:opacity-100 transition">
-                                    {row.hunk_revert_target && (
-                                      <button
-                                        onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
-                                        disabled={revertingKey !== null}
-                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
-                                        title={`Revert entire change hunk to ${baseRef}`}
-                                      >
-                                        {revertingKey === hunkRevKey ? (
-                                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                        ) : (
-                                          <RotateCcw className="w-2.5 h-2.5" />
-                                        )}
-                                        Hunk
-                                      </button>
-                                    )}
-                                    {row.revert_target && (
-                                      <button
-                                        onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
-                                        disabled={revertingKey !== null}
-                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
-                                        title={`Revert this change to ${baseRef}`}
-                                      >
-                                        {revertingKey === rowRevKey ? (
-                                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                        ) : (
-                                          <RotateCcw className="w-2.5 h-2.5" />
-                                        )}
-                                        Revert
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
+                                {(canPartialRevert || stageActionMode) &&
+                                  row.status !== 'equal' &&
+                                  (row.revert_target || row.hunk_revert_target) && (
+                                    <div className="shrink-0 flex items-center gap-1 pr-2 py-1 opacity-75 group-hover:opacity-100 transition">
+                                      {stageActionMode && row.hunk_revert_target && (
+                                        <button
+                                          onClick={() => handleStageAction(hunkStageKey, row.hunk_revert_target!)}
+                                          disabled={revertingKey !== null}
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 transition ${
+                                            stageActionMode === 'unstage'
+                                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100'
+                                              : 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100'
+                                          }`}
+                                          title={stageActionMode === 'unstage' ? 'Unstage entire hunk' : 'Stage entire hunk'}
+                                        >
+                                          {revertingKey === hunkStageKey ? (
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                          ) : stageActionMode === 'unstage' ? (
+                                            <Minus className="w-2.5 h-2.5" />
+                                          ) : (
+                                            <Plus className="w-2.5 h-2.5" />
+                                          )}
+                                          Hunk
+                                        </button>
+                                      )}
+                                      {stageActionMode && row.revert_target && (
+                                        <button
+                                          onClick={() => handleStageAction(rowStageKey, row.revert_target!)}
+                                          disabled={revertingKey !== null}
+                                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 transition ${
+                                            stageActionMode === 'unstage'
+                                              ? 'border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60'
+                                              : 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/60'
+                                          }`}
+                                          title={stageActionMode === 'unstage' ? 'Unstage this line' : 'Stage this line'}
+                                        >
+                                          {revertingKey === rowStageKey ? (
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                          ) : stageActionMode === 'unstage' ? (
+                                            <Minus className="w-2.5 h-2.5" />
+                                          ) : (
+                                            <Plus className="w-2.5 h-2.5" />
+                                          )}
+                                          {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                                        </button>
+                                      )}
+                                      {canPartialRevert && row.hunk_revert_target && (
+                                        <button
+                                          onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
+                                          disabled={revertingKey !== null}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
+                                          title={`Revert entire change hunk to ${baseRef}`}
+                                        >
+                                          {revertingKey === hunkRevKey ? (
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                          ) : (
+                                            <RotateCcw className="w-2.5 h-2.5" />
+                                          )}
+                                          Hunk
+                                        </button>
+                                      )}
+                                      {canPartialRevert && row.revert_target && (
+                                        <button
+                                          onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
+                                          disabled={revertingKey !== null}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
+                                          title={`Revert this change to ${baseRef}`}
+                                        >
+                                          {revertingKey === rowRevKey ? (
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                          ) : (
+                                            <RotateCcw className="w-2.5 h-2.5" />
+                                          )}
+                                          Revert
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                               </div>
                             </div>
                           )
@@ -831,7 +1101,7 @@ export function DiffViewer({
                     </div>
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13.5px] leading-relaxed">
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13.5px] leading-relaxed select-text">
                     {filteredInline.length === 0 ? (
                       <div className="p-10 text-center text-sm text-slate-400">
                         No matching lines to display.
@@ -864,12 +1134,65 @@ export function DiffViewer({
                                 : ' '
                         const rowRevKey = `text-inl-${row.index}`
                         const hunkRevKey = `text-inl-hunk-${row.index}`
+                        const rowStageKey = `text-inl-stg-${row.index}`
+                        const hunkStageKey = `text-inl-hunk-stg-${row.index}`
+                        const buildWordTarget = (opIndex: number): RevertTarget | null => {
+                          if (diff.category === 'text' && row.left_line !== null && row.right_line !== null) {
+                            return {
+                              kind: 'text_word',
+                              left_line: row.left_line,
+                              right_line: row.right_line,
+                              op_index: opIndex,
+                            }
+                          }
+                          if (
+                            row.revert_target?.kind === 'docx_block' &&
+                            row.revert_target.action === 'modified' &&
+                            typeof row.revert_target.base_body_index === 'number' &&
+                            typeof row.revert_target.compare_body_index === 'number'
+                          ) {
+                            return {
+                              kind: 'docx_word',
+                              base_body_index: row.revert_target.base_body_index,
+                              compare_body_index: row.revert_target.compare_body_index,
+                              op_indices: [opIndex],
+                              block_kind: row.revert_target.block_kind,
+                            }
+                          }
+                          return null
+                        }
+                        const canWordAct =
+                          row.status === 'modified' &&
+                          (stageActionMode || canPartialRevert) &&
+                          buildWordTarget(0) !== null
+                        const wordActions: WordSpanActions | undefined = canWordAct
+                          ? {
+                              stageMode: stageActionMode,
+                              canRevert: canPartialRevert,
+                              busy: revertingKey !== null,
+                              activeOp:
+                                activeWordSelection?.row === row.index ? activeWordSelection.op : null,
+                              onSelectOp: (op) =>
+                                setActiveWordSelection(op === null ? null : { row: row.index, op }),
+                              onStageWord: (opIndex) => {
+                                const t = buildWordTarget(opIndex)
+                                if (t) handleStageAction(`word-inl-stg-${row.index}-${opIndex}`, t)
+                              },
+                              onRevertWord: (opIndex) => {
+                                const t = buildWordTarget(opIndex)
+                                if (t) handlePartialRevert(`word-inl-rev-${row.index}-${opIndex}`, t)
+                              },
+                            }
+                          : undefined
 
                         return (
                           <div
                             key={row.index}
                             ref={(el) => {
                               rowRefs.current[row.index] = el
+                            }}
+                            onClick={() => {
+                              if (activeWordSelection) setActiveWordSelection(null)
                             }}
                             className={`group flex items-stretch ${rowBg}`}
                           >
@@ -885,42 +1208,86 @@ export function DiffViewer({
                               {marker}
                             </span>
                             <div className="px-4 py-1.5 whitespace-pre-wrap break-words flex-1 text-slate-800 dark:text-slate-200">
-                              <SpanList spans={row.spans} mode="inline" />
+                              <SpanList spans={row.spans} mode="inline" wordActions={wordActions} />
                             </div>
-                            {canPartialRevert && row.status !== 'equal' && (row.revert_target || row.hunk_revert_target) && (
-                              <div className="shrink-0 flex items-center gap-1 pr-3 py-1 opacity-75 group-hover:opacity-100 transition">
-                                {row.hunk_revert_target && (
-                                  <button
-                                    onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
-                                    disabled={revertingKey !== null}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
-                                    title={`Revert entire change hunk to ${baseRef}`}
-                                  >
-                                    {revertingKey === hunkRevKey ? (
-                                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                    ) : (
-                                      <RotateCcw className="w-2.5 h-2.5" />
-                                    )}
-                                    Hunk
-                                  </button>
-                                )}
-                                {row.revert_target && (
-                                  <button
-                                    onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
-                                    disabled={revertingKey !== null}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
-                                    title={`Revert this change to ${baseRef}`}
-                                  >
-                                    {revertingKey === rowRevKey ? (
-                                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                    ) : (
-                                      <RotateCcw className="w-2.5 h-2.5" />
-                                    )}
-                                    Revert
-                                  </button>
-                                )}
-                              </div>
-                            )}
+                            {(canPartialRevert || stageActionMode) &&
+                              row.status !== 'equal' &&
+                              (row.revert_target || row.hunk_revert_target) && (
+                                <div className="shrink-0 flex items-center gap-1 pr-3 py-1 opacity-75 group-hover:opacity-100 transition">
+                                  {stageActionMode && row.hunk_revert_target && (
+                                    <button
+                                      onClick={() => handleStageAction(hunkStageKey, row.hunk_revert_target!)}
+                                      disabled={revertingKey !== null}
+                                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 transition ${
+                                        stageActionMode === 'unstage'
+                                          ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100'
+                                          : 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100'
+                                      }`}
+                                      title={stageActionMode === 'unstage' ? 'Unstage entire hunk' : 'Stage entire hunk'}
+                                    >
+                                      {revertingKey === hunkStageKey ? (
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                      ) : stageActionMode === 'unstage' ? (
+                                        <Minus className="w-2.5 h-2.5" />
+                                      ) : (
+                                        <Plus className="w-2.5 h-2.5" />
+                                      )}
+                                      Hunk
+                                    </button>
+                                  )}
+                                  {stageActionMode && row.revert_target && (
+                                    <button
+                                      onClick={() => handleStageAction(rowStageKey, row.revert_target!)}
+                                      disabled={revertingKey !== null}
+                                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border disabled:opacity-50 transition ${
+                                        stageActionMode === 'unstage'
+                                          ? 'border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60'
+                                          : 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/60'
+                                      }`}
+                                      title={stageActionMode === 'unstage' ? 'Unstage this line' : 'Stage this line'}
+                                    >
+                                      {revertingKey === rowStageKey ? (
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                      ) : stageActionMode === 'unstage' ? (
+                                        <Minus className="w-2.5 h-2.5" />
+                                      ) : (
+                                        <Plus className="w-2.5 h-2.5" />
+                                      )}
+                                      {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                                    </button>
+                                  )}
+                                  {canPartialRevert && row.hunk_revert_target && (
+                                    <button
+                                      onClick={() => handlePartialRevert(hunkRevKey, row.hunk_revert_target!)}
+                                      disabled={revertingKey !== null}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-50 transition"
+                                      title={`Revert entire change hunk to ${baseRef}`}
+                                    >
+                                      {revertingKey === hunkRevKey ? (
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                      ) : (
+                                        <RotateCcw className="w-2.5 h-2.5" />
+                                      )}
+                                      Hunk
+                                    </button>
+                                  )}
+                                  {canPartialRevert && row.revert_target && (
+                                    <button
+                                      onClick={() => handlePartialRevert(rowRevKey, row.revert_target!)}
+                                      disabled={revertingKey !== null}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 disabled:opacity-50 transition"
+                                      title={`Revert this change to ${baseRef}`}
+                                    >
+                                      {revertingKey === rowRevKey ? (
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                      ) : (
+                                        <RotateCcw className="w-2.5 h-2.5" />
+                                      )}
+                                      Revert
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                           </div>
                         )
                       })
@@ -941,17 +1308,22 @@ function RichDocxTableDiff({
   mode,
   baseLabel,
   canRevert,
+  stageActionMode,
   revertingKey,
   onRevert,
+  onStageAction,
 }: {
   tableDiff: RichTableDiff
   mode: 'inline' | 'left' | 'right'
   baseLabel: string
   canRevert: boolean
+  stageActionMode: StageActionMode
   revertingKey: string | null
   onRevert: (key: string, target: RevertTarget) => void
+  onStageAction: (key: string, target: RevertTarget) => void
 }) {
-  const showRowAction = canRevert && mode !== 'left'
+  const hasAction = canRevert || Boolean(stageActionMode)
+  const showRowAction = hasAction && mode !== 'left'
 
   return (
     <div className="dg-table-wrap">
@@ -960,10 +1332,12 @@ function RichDocxTableDiff({
           {tableDiff.rows.map((row) => {
             const Tag = row.is_header ? 'th' : 'td'
             const rowKey = `docx-tbl-row-${tableDiff.compare_body_index}-${row.row_index}`
+            const rowStageKey = `docx-tbl-row-stg-${tableDiff.compare_body_index}-${row.row_index}`
             return (
               <tr key={row.row_index} className="group/row">
                 {row.cells.map((cell) => {
                   const cellKey = `docx-tbl-cell-${tableDiff.compare_body_index}-${row.row_index}-${cell.col_index}`
+                  const cellStageKey = `docx-tbl-cell-stg-${tableDiff.compare_body_index}-${row.row_index}-${cell.col_index}`
                   let cellClass = ''
                   let style: React.CSSProperties | undefined
                   let htmlContent = cell.inline_html
@@ -988,20 +1362,100 @@ function RichDocxTableDiff({
                     else if (cell.new_bg) style = { background: cell.new_bg }
                   }
 
-                  const canRevertCell = Boolean(canRevert && mode !== 'left' && cell.revert_target)
+                  const canActCell = Boolean(hasAction && mode !== 'left' && cell.revert_target)
 
                   return (
                     <Tag key={cell.col_index} className={`group/cell ${cellClass}`} style={style}>
                       <div className="flex items-start justify-between gap-1.5">
                         <span dangerouslySetInnerHTML={{ __html: htmlContent }} />
-                        {canRevertCell && cell.revert_target && (
+                        {canActCell && cell.revert_target && (
+                          <div className="shrink-0 inline-flex items-center gap-0.5 opacity-65 group-hover/cell:opacity-100 transition">
+                            {stageActionMode && (
+                              <button
+                                onClick={() => onStageAction(cellStageKey, cell.revert_target!)}
+                                disabled={revertingKey !== null}
+                                className={`p-0.5 rounded border bg-white/90 dark:bg-slate-800 disabled:opacity-40 transition ${
+                                  stageActionMode === 'unstage'
+                                    ? 'border-amber-300 dark:border-amber-700 text-amber-600 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950'
+                                    : 'border-emerald-300 dark:border-emerald-700 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950'
+                                }`}
+                                title={
+                                  stageActionMode === 'unstage'
+                                    ? 'Unstage this table cell'
+                                    : 'Stage this table cell'
+                                }
+                              >
+                                {revertingKey === cellStageKey ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : stageActionMode === 'unstage' ? (
+                                  <Minus className="w-3 h-3" />
+                                ) : (
+                                  <Plus className="w-3 h-3" />
+                                )}
+                              </button>
+                            )}
+                            {canRevert && (
+                              <button
+                                onClick={() => onRevert(cellKey, cell.revert_target!)}
+                                disabled={revertingKey !== null}
+                                className="p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                                title={`Revert this table cell to "${cell.old_text || '(empty)'}" (${baseLabel})`}
+                              >
+                                {revertingKey === cellKey ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="w-3 h-3" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </Tag>
+                  )
+                })}
+                {showRowAction && (
+                  <Tag className="w-16 text-center bg-slate-50/70 dark:bg-slate-900/60">
+                    {row.revert_target && (
+                      <div className="inline-flex items-center justify-center gap-1">
+                        {stageActionMode && (
                           <button
-                            onClick={() => onRevert(cellKey, cell.revert_target!)}
+                            onClick={() => onStageAction(rowStageKey, row.revert_target!)}
                             disabled={revertingKey !== null}
-                            className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
-                            title={`Revert this table cell to "${cell.old_text || '(empty)'}" (${baseLabel})`}
+                            className={`inline-flex items-center justify-center p-1 rounded border disabled:opacity-40 transition ${
+                              stageActionMode === 'unstage'
+                                ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 hover:bg-amber-100'
+                                : 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100'
+                            }`}
+                            title={
+                              stageActionMode === 'unstage'
+                                ? `Unstage table row ${row.row_index + 1}`
+                                : `Stage table row ${row.row_index + 1}`
+                            }
                           >
-                            {revertingKey === cellKey ? (
+                            {revertingKey === rowStageKey ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : stageActionMode === 'unstage' ? (
+                              <Minus className="w-3 h-3" />
+                            ) : (
+                              <Plus className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
+                        {canRevert && (
+                          <button
+                            onClick={() => onRevert(rowKey, row.revert_target!)}
+                            disabled={revertingKey !== null}
+                            className="inline-flex items-center justify-center p-1 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-40 transition"
+                            title={
+                              row.status === 'add'
+                                ? `Remove added row ${row.row_index + 1}`
+                                : row.status === 'del'
+                                  ? `Restore deleted row ${row.row_index + 1} from ${baseLabel}`
+                                  : `Revert entire row ${row.row_index + 1} to ${baseLabel}`
+                            }
+                          >
+                            {revertingKey === rowKey ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
                               <RotateCcw className="w-3 h-3" />
@@ -1009,30 +1463,6 @@ function RichDocxTableDiff({
                           </button>
                         )}
                       </div>
-                    </Tag>
-                  )
-                })}
-                {showRowAction && (
-                  <Tag className="w-10 text-center bg-slate-50/70 dark:bg-slate-900/60">
-                    {row.revert_target && (
-                      <button
-                        onClick={() => onRevert(rowKey, row.revert_target!)}
-                        disabled={revertingKey !== null}
-                        className="inline-flex items-center justify-center p-1 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900 disabled:opacity-40 transition"
-                        title={
-                          row.status === 'add'
-                            ? `Remove added row ${row.row_index + 1}`
-                            : row.status === 'del'
-                              ? `Restore deleted row ${row.row_index + 1} from ${baseLabel}`
-                              : `Revert entire row ${row.row_index + 1} to ${baseLabel}`
-                        }
-                      >
-                        {revertingKey === rowKey ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <RotateCcw className="w-3 h-3" />
-                        )}
-                      </button>
                     )}
                   </Tag>
                 )}
@@ -1053,8 +1483,10 @@ function FormattedHtmlDiffPane({
   baseLabel,
   compareLabel,
   canRevert,
+  stageActionMode,
   revertingKey,
   onRevert,
+  onStageAction,
 }: {
   richHtml: RichHtmlDiffPayload | null
   loading: boolean
@@ -1063,9 +1495,13 @@ function FormattedHtmlDiffPane({
   baseLabel: string
   compareLabel: string
   canRevert: boolean
+  stageActionMode: StageActionMode
   revertingKey: string | null
   onRevert: (key: string, target: RevertTarget) => void
+  onStageAction: (key: string, target: RevertTarget) => void
 }) {
+  const [activeRichWord, setActiveRichWord] = useState<{ block: number; op: number } | null>(null)
+
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center h-64 text-slate-500 dark:text-slate-400 gap-2">
@@ -1085,16 +1521,93 @@ function FormattedHtmlDiffPane({
 
   const blocks = richHtml.blocks.filter((b) => !(onlyChanges && b.status === 'equal'))
   const hasChangedBlocks = richHtml.blocks.some((b) => b.status !== 'equal')
+  const hasAnyAction = canRevert || Boolean(stageActionMode)
 
-  const revertBanner = canRevert && hasChangedBlocks && (
+  const revertBanner = hasAnyAction && hasChangedBlocks && (
     <div className="mb-3 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 shadow-sm">
-      <RotateCcw className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-      <span>
-        Click <strong className="text-slate-800 dark:text-slate-100">Revert</strong> on any changed paragraph, heading, image, table, row, or table cell to roll it back to{' '}
-        <code className="font-mono">{baseLabel}</code>.
-      </span>
+      {stageActionMode === 'unstage' ? (
+        <>
+          <Minus className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+          <span>
+            Click <strong className="text-slate-800 dark:text-slate-100">Unstage</strong> on any block/cell, or click any highlighted word to unstage just that word.
+          </span>
+        </>
+      ) : (
+        <>
+          <Plus className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+          <span>
+            Click <strong className="text-slate-800 dark:text-slate-100">Stage</strong> / <strong className="text-slate-800 dark:text-slate-100">Revert</strong> on any block/cell, or click any highlighted word to stage/revert just that word.
+          </span>
+        </>
+      )}
     </div>
   )
+
+  const renderWordInteractiveBlock = (
+    b: RichHtmlDiffPayload['blocks'][number],
+    paneMode: 'left' | 'right' | 'inline'
+  ) => {
+    const ws = b.word_spans
+    const rev = b.revert_target
+    if (
+      !ws ||
+      !hasAnyAction ||
+      !rev ||
+      rev.kind !== 'docx_block' ||
+      rev.action !== 'modified' ||
+      typeof rev.base_body_index !== 'number' ||
+      typeof rev.compare_body_index !== 'number'
+    ) {
+      return null
+    }
+    const spans =
+      paneMode === 'left'
+        ? ws.left_spans
+        : paneMode === 'right'
+          ? ws.right_spans
+          : ws.inline_spans
+    const wordActions: WordSpanActions = {
+      stageMode: stageActionMode,
+      canRevert,
+      busy: revertingKey !== null,
+      activeOp: activeRichWord?.block === b.index ? activeRichWord.op : null,
+      onSelectOp: (op) => setActiveRichWord(op === null ? null : { block: b.index, op }),
+      onStageWord: (opIndex) =>
+        onStageAction(`docx-word-stg-${b.index}-${opIndex}`, {
+          kind: 'docx_word',
+          base_body_index: rev.base_body_index!,
+          compare_body_index: rev.compare_body_index!,
+          op_indices: [opIndex],
+          block_kind: rev.block_kind,
+        }),
+      onRevertWord: (opIndex) =>
+        onRevert(`docx-word-rev-${b.index}-${opIndex}`, {
+          kind: 'docx_word',
+          base_body_index: rev.base_body_index!,
+          compare_body_index: rev.compare_body_index!,
+          op_indices: [opIndex],
+          block_kind: rev.block_kind,
+        }),
+    }
+    const cls =
+      ws.tag === 'p'
+        ? ws.bullet
+          ? 'dg-li'
+          : 'dg-p'
+        : `dg-${ws.tag}`
+    const Tag = (['h1', 'h2', 'h3', 'h4', 'p'].includes(ws.tag) ? ws.tag : 'p') as
+      | 'h1'
+      | 'h2'
+      | 'h3'
+      | 'h4'
+      | 'p'
+    return (
+      <Tag className={cls} onClick={() => activeRichWord && setActiveRichWord(null)}>
+        {ws.bullet ? '• ' : ''}
+        <SpanList spans={spans} mode={paneMode} wordActions={wordActions} />
+      </Tag>
+    )
+  }
 
   if (viewMode === 'inline') {
     return (
@@ -1107,11 +1620,12 @@ function FormattedHtmlDiffPane({
             ) : (
               blocks.map((b) => {
                 const blockKey = `docx-blk-inl-${b.index}`
+                const blockStageKey = `docx-blk-inl-stg-${b.index}`
                 return (
                   <div
                     key={b.index}
                     className={`group relative rounded-lg transition ${
-                      b.status !== 'equal' ? 'pr-24 hover:ring-1 hover:ring-slate-200 dark:hover:ring-slate-700' : ''
+                      b.status !== 'equal' && hasAnyAction ? 'pr-36 hover:ring-1 hover:ring-slate-200 dark:hover:ring-slate-700' : ''
                     }`}
                   >
                     {b.kind === 'table' && b.table_diff ? (
@@ -1120,26 +1634,59 @@ function FormattedHtmlDiffPane({
                         mode="inline"
                         baseLabel={baseLabel}
                         canRevert={canRevert}
+                        stageActionMode={stageActionMode}
                         revertingKey={revertingKey}
                         onRevert={onRevert}
+                        onStageAction={onStageAction}
                       />
                     ) : (
-                      <div dangerouslySetInnerHTML={{ __html: b.inline_html }} />
+                      renderWordInteractiveBlock(b, 'inline') ?? (
+                        <div dangerouslySetInnerHTML={{ __html: b.inline_html }} />
+                      )
                     )}
-                    {canRevert && b.status !== 'equal' && b.revert_target && (
-                      <button
-                        onClick={() => onRevert(blockKey, b.revert_target!)}
-                        disabled={revertingKey !== null}
-                        className="absolute top-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm opacity-80 group-hover:opacity-100 disabled:opacity-40 transition"
-                        title={`Revert this ${b.kind} to ${baseLabel}`}
-                      >
-                        {revertingKey === blockKey ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <RotateCcw className="w-3 h-3" />
+                    {hasAnyAction && b.status !== 'equal' && b.revert_target && (
+                      <div className="absolute top-1.5 right-1.5 inline-flex items-center gap-1 opacity-80 group-hover:opacity-100 transition">
+                        {stageActionMode && (
+                          <button
+                            onClick={() => onStageAction(blockStageKey, b.revert_target!)}
+                            disabled={revertingKey !== null}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border shadow-sm disabled:opacity-40 transition ${
+                              stageActionMode === 'unstage'
+                                ? 'border-amber-300 dark:border-amber-700 bg-white/95 dark:bg-slate-800/95 text-amber-700 dark:text-amber-300 hover:bg-amber-50'
+                                : 'border-emerald-300 dark:border-emerald-700 bg-white/95 dark:bg-slate-800/95 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50'
+                            }`}
+                            title={
+                              stageActionMode === 'unstage'
+                                ? `Unstage this ${b.kind}`
+                                : `Stage this ${b.kind}`
+                            }
+                          >
+                            {revertingKey === blockStageKey ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : stageActionMode === 'unstage' ? (
+                              <Minus className="w-3 h-3" />
+                            ) : (
+                              <Plus className="w-3 h-3" />
+                            )}
+                            {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                          </button>
                         )}
-                        Revert {b.kind === 'table' ? 'table' : ''}
-                      </button>
+                        {canRevert && (
+                          <button
+                            onClick={() => onRevert(blockKey, b.revert_target!)}
+                            disabled={revertingKey !== null}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm disabled:opacity-40 transition"
+                            title={`Revert this ${b.kind} to ${baseLabel}`}
+                          >
+                            {revertingKey === blockKey ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                            Revert
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )
@@ -1170,6 +1717,7 @@ function FormattedHtmlDiffPane({
             ) : (
               blocks.map((b) => {
                 const blockKey = `docx-blk-sbs-${b.index}`
+                const blockStageKey = `docx-blk-sbs-stg-${b.index}`
                 return (
                   <div key={b.index} className="group grid grid-cols-2">
                     <div
@@ -1187,16 +1735,20 @@ function FormattedHtmlDiffPane({
                           mode="left"
                           baseLabel={baseLabel}
                           canRevert={false}
+                          stageActionMode={null}
                           revertingKey={revertingKey}
                           onRevert={onRevert}
+                          onStageAction={onStageAction}
                         />
                       ) : (
-                        <div dangerouslySetInnerHTML={{ __html: b.left_html }} />
+                        renderWordInteractiveBlock(b, 'left') ?? (
+                          <div dangerouslySetInnerHTML={{ __html: b.left_html }} />
+                        )
                       )}
                     </div>
                     <div
                       className={`relative px-6 py-3 ${
-                        b.status !== 'equal' && canRevert ? 'pr-24' : ''
+                        b.status !== 'equal' && hasAnyAction ? 'pr-36' : ''
                       } ${
                         b.status === 'add'
                           ? 'bg-emerald-50/50 dark:bg-emerald-950/25'
@@ -1211,26 +1763,59 @@ function FormattedHtmlDiffPane({
                           mode="right"
                           baseLabel={baseLabel}
                           canRevert={canRevert}
+                          stageActionMode={stageActionMode}
                           revertingKey={revertingKey}
                           onRevert={onRevert}
+                          onStageAction={onStageAction}
                         />
                       ) : (
-                        <div dangerouslySetInnerHTML={{ __html: b.right_html }} />
+                        renderWordInteractiveBlock(b, 'right') ?? (
+                          <div dangerouslySetInnerHTML={{ __html: b.right_html }} />
+                        )
                       )}
-                      {canRevert && b.status !== 'equal' && b.revert_target && (
-                        <button
-                          onClick={() => onRevert(blockKey, b.revert_target!)}
-                          disabled={revertingKey !== null}
-                          className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm opacity-80 group-hover:opacity-100 disabled:opacity-40 transition"
-                          title={`Revert this ${b.kind} to ${baseLabel}`}
-                        >
-                          {revertingKey === blockKey ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <RotateCcw className="w-3 h-3" />
+                      {hasAnyAction && b.status !== 'equal' && b.revert_target && (
+                        <div className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 opacity-80 group-hover:opacity-100 transition">
+                          {stageActionMode && (
+                            <button
+                              onClick={() => onStageAction(blockStageKey, b.revert_target!)}
+                              disabled={revertingKey !== null}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border shadow-sm disabled:opacity-40 transition ${
+                                stageActionMode === 'unstage'
+                                  ? 'border-amber-300 dark:border-amber-700 bg-white/95 dark:bg-slate-800/95 text-amber-700 dark:text-amber-300 hover:bg-amber-50'
+                                  : 'border-emerald-300 dark:border-emerald-700 bg-white/95 dark:bg-slate-800/95 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50'
+                              }`}
+                              title={
+                                stageActionMode === 'unstage'
+                                  ? `Unstage this ${b.kind}`
+                                  : `Stage this ${b.kind}`
+                              }
+                            >
+                              {revertingKey === blockStageKey ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : stageActionMode === 'unstage' ? (
+                                <Minus className="w-3 h-3" />
+                              ) : (
+                                <Plus className="w-3 h-3" />
+                              )}
+                              {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                            </button>
                           )}
-                          Revert
-                        </button>
+                          {canRevert && (
+                            <button
+                              onClick={() => onRevert(blockKey, b.revert_target!)}
+                              disabled={revertingKey !== null}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-800/95 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/70 shadow-sm disabled:opacity-40 transition"
+                              title={`Revert this ${b.kind} to ${baseLabel}`}
+                            >
+                              {revertingKey === blockKey ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="w-3 h-3" />
+                              )}
+                              Revert
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -1252,8 +1837,10 @@ function SpreadsheetDiffView({
   baseLabel,
   compareLabel,
   canRevert,
+  stageActionMode,
   revertingKey,
   onRevert,
+  onStageAction,
 }: {
   sheet: SheetDiff
   viewMode: 'side-by-side' | 'inline'
@@ -1262,8 +1849,10 @@ function SpreadsheetDiffView({
   baseLabel: string
   compareLabel: string
   canRevert: boolean
+  stageActionMode: StageActionMode
   revertingKey: string | null
   onRevert: (key: string, target: RevertTarget) => void
+  onStageAction: (key: string, target: RevertTarget) => void
 }) {
   const [syncZoom, setSyncZoom] = useState(true)
   const [baseZoom, setBaseZoom] = useState(100)
@@ -1377,10 +1966,19 @@ function SpreadsheetDiffView({
         <span>• {sheet.stats.modified_cells} modified</span>
         <span className="text-emerald-600 dark:text-emerald-400">+{sheet.stats.added_cells} added</span>
         <span className="text-rose-600 dark:text-rose-400">-{sheet.stats.removed_cells} cleared</span>
-        {canRevert && sheet.status !== 'equal' && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium">
-            <RotateCcw className="w-3 h-3" />
-            Click ↩ on any changed cell or row to revert to {baseLabel}
+        {(canRevert || stageActionMode) && sheet.status !== 'equal' && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">
+            {stageActionMode === 'unstage' ? (
+              <>
+                <Minus className="w-3 h-3" />
+                Click − on any cell or row to unstage
+              </>
+            ) : (
+              <>
+                <Plus className="w-3 h-3" />
+                Click + to stage or ↩ to revert any changed cell or row
+              </>
+            )}
           </span>
         )}
       </div>
@@ -1497,6 +2095,36 @@ function SpreadsheetDiffView({
                     >
                       <div className="inline-flex items-center gap-1">
                         <span>{row.row_number}</span>
+                        {stageActionMode && row.status !== 'equal' && (
+                          <button
+                            onClick={() =>
+                              onStageAction(`sheet-inl-row-stg-${sheet.name}-${row.row_number}`, {
+                                kind: 'sheet_row',
+                                sheet: sheet.name,
+                                row: row.row_number,
+                              })
+                            }
+                            disabled={revertingKey !== null}
+                            className={`p-0.5 rounded disabled:opacity-40 transition ${
+                              stageActionMode === 'unstage'
+                                ? 'text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70'
+                                : 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                            }`}
+                            title={
+                              stageActionMode === 'unstage'
+                                ? `Unstage row ${row.row_number} in "${sheet.name}"`
+                                : `Stage row ${row.row_number} in "${sheet.name}"`
+                            }
+                          >
+                            {revertingKey === `sheet-inl-row-stg-${sheet.name}-${row.row_number}` ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : stageActionMode === 'unstage' ? (
+                              <Minus className="w-3 h-3" />
+                            ) : (
+                              <Plus className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
                         {canRevert && row.status !== 'equal' && (
                           <button
                             onClick={() =>
@@ -1507,7 +2135,7 @@ function SpreadsheetDiffView({
                               })
                             }
                             disabled={revertingKey !== null}
-                            className="p-0.5 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-40 transition"
+                            className="p-0.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/70 disabled:opacity-40 transition"
                             title={`Revert entire row ${row.row_number} in "${sheet.name}" to ${baseLabel}`}
                           >
                             {revertingKey === rowRevKey ? (
@@ -1562,26 +2190,61 @@ function SpreadsheetDiffView({
                                 </div>
                               )}
                             </div>
-                            {canRevert && cell.status !== 'equal' && (
-                              <button
-                                onClick={() =>
-                                  onRevert(cellRevKey, {
-                                    kind: 'sheet_cell',
-                                    sheet: sheet.name,
-                                    row: row.row_number,
-                                    col: cell.col,
-                                  })
-                                }
-                                disabled={revertingKey !== null}
-                                className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
-                                title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
-                              >
-                                {revertingKey === cellRevKey ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <RotateCcw className="w-3 h-3" />
+                            {(canRevert || stageActionMode) && cell.status !== 'equal' && (
+                              <div className="shrink-0 inline-flex items-center gap-0.5 opacity-65 group-hover/cell:opacity-100 transition">
+                                {stageActionMode && (
+                                  <button
+                                    onClick={() =>
+                                      onStageAction(`sheet-inl-cell-stg-${sheet.name}-${row.row_number}-${cell.col}`, {
+                                        kind: 'sheet_cell',
+                                        sheet: sheet.name,
+                                        row: row.row_number,
+                                        col: cell.col,
+                                      })
+                                    }
+                                    disabled={revertingKey !== null}
+                                    className={`p-0.5 rounded border bg-white/90 dark:bg-slate-800 disabled:opacity-40 transition ${
+                                      stageActionMode === 'unstage'
+                                        ? 'border-amber-300 dark:border-amber-700 text-amber-600 dark:text-amber-300 hover:bg-amber-50'
+                                        : 'border-emerald-300 dark:border-emerald-700 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-50'
+                                    }`}
+                                    title={
+                                      stageActionMode === 'unstage'
+                                        ? `Unstage cell ${cell.col}${row.row_number}`
+                                        : `Stage cell ${cell.col}${row.row_number}`
+                                    }
+                                  >
+                                    {revertingKey === `sheet-inl-cell-stg-${sheet.name}-${row.row_number}-${cell.col}` ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : stageActionMode === 'unstage' ? (
+                                      <Minus className="w-3 h-3" />
+                                    ) : (
+                                      <Plus className="w-3 h-3" />
+                                    )}
+                                  </button>
                                 )}
-                              </button>
+                                {canRevert && (
+                                  <button
+                                    onClick={() =>
+                                      onRevert(cellRevKey, {
+                                        kind: 'sheet_cell',
+                                        sheet: sheet.name,
+                                        row: row.row_number,
+                                        col: cell.col,
+                                      })
+                                    }
+                                    disabled={revertingKey !== null}
+                                    className="p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                                    title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
+                                  >
+                                    {revertingKey === cellRevKey ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         </td>
@@ -1765,6 +2428,36 @@ function SpreadsheetDiffView({
                       >
                         <div className="inline-flex items-center gap-1">
                           <span>{row.row_number}</span>
+                          {stageActionMode && row.status !== 'equal' && (
+                            <button
+                              onClick={() =>
+                                onStageAction(`sheet-sbs-row-stg-${sheet.name}-${row.row_number}`, {
+                                  kind: 'sheet_row',
+                                  sheet: sheet.name,
+                                  row: row.row_number,
+                                })
+                              }
+                              disabled={revertingKey !== null}
+                              className={`p-0.5 rounded disabled:opacity-40 transition ${
+                                stageActionMode === 'unstage'
+                                  ? 'text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70'
+                                  : 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                              }`}
+                              title={
+                                stageActionMode === 'unstage'
+                                  ? `Unstage row ${row.row_number} in "${sheet.name}"`
+                                  : `Stage row ${row.row_number} in "${sheet.name}"`
+                              }
+                            >
+                              {revertingKey === `sheet-sbs-row-stg-${sheet.name}-${row.row_number}` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : stageActionMode === 'unstage' ? (
+                                <Minus className="w-3 h-3" />
+                              ) : (
+                                <Plus className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
                           {canRevert && row.status !== 'equal' && (
                             <button
                               onClick={() =>
@@ -1775,7 +2468,7 @@ function SpreadsheetDiffView({
                                 })
                               }
                               disabled={revertingKey !== null}
-                              className="p-0.5 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-40 transition"
+                              className="p-0.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/70 disabled:opacity-40 transition"
                               title={`Revert entire row ${row.row_number} in "${sheet.name}" to ${baseLabel}`}
                             >
                               {revertingKey === rowRevKey ? (
@@ -1809,26 +2502,61 @@ function SpreadsheetDiffView({
                                   cell.new_value
                                 )}
                               </span>
-                              {canRevert && cell.status !== 'equal' && (
-                                <button
-                                  onClick={() =>
-                                    onRevert(cellRevKey, {
-                                      kind: 'sheet_cell',
-                                      sheet: sheet.name,
-                                      row: row.row_number,
-                                      col: cell.col,
-                                    })
-                                  }
-                                  disabled={revertingKey !== null}
-                                  className="shrink-0 opacity-65 group-hover/cell:opacity-100 p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
-                                  title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
-                                >
-                                  {revertingKey === cellRevKey ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <RotateCcw className="w-3 h-3" />
+                              {(canRevert || stageActionMode) && cell.status !== 'equal' && (
+                                <div className="shrink-0 inline-flex items-center gap-0.5 opacity-65 group-hover/cell:opacity-100 transition">
+                                  {stageActionMode && (
+                                    <button
+                                      onClick={() =>
+                                        onStageAction(`sheet-sbs-cell-stg-${sheet.name}-${row.row_number}-${cell.col}`, {
+                                          kind: 'sheet_cell',
+                                          sheet: sheet.name,
+                                          row: row.row_number,
+                                          col: cell.col,
+                                        })
+                                      }
+                                      disabled={revertingKey !== null}
+                                      className={`p-0.5 rounded border bg-white/90 dark:bg-slate-800 disabled:opacity-40 transition ${
+                                        stageActionMode === 'unstage'
+                                          ? 'border-amber-300 dark:border-amber-700 text-amber-600 dark:text-amber-300 hover:bg-amber-50'
+                                          : 'border-emerald-300 dark:border-emerald-700 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-50'
+                                      }`}
+                                      title={
+                                        stageActionMode === 'unstage'
+                                          ? `Unstage cell ${cell.col}${row.row_number}`
+                                          : `Stage cell ${cell.col}${row.row_number}`
+                                      }
+                                    >
+                                      {revertingKey === `sheet-sbs-cell-stg-${sheet.name}-${row.row_number}-${cell.col}` ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : stageActionMode === 'unstage' ? (
+                                        <Minus className="w-3 h-3" />
+                                      ) : (
+                                        <Plus className="w-3 h-3" />
+                                      )}
+                                    </button>
                                   )}
-                                </button>
+                                  {canRevert && (
+                                    <button
+                                      onClick={() =>
+                                        onRevert(cellRevKey, {
+                                          kind: 'sheet_cell',
+                                          sheet: sheet.name,
+                                          row: row.row_number,
+                                          col: cell.col,
+                                        })
+                                      }
+                                      disabled={revertingKey !== null}
+                                      className="p-0.5 rounded border border-rose-200 dark:border-rose-700 bg-white/90 dark:bg-slate-800 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950 disabled:opacity-40 transition"
+                                      title={`Revert ${cell.col}${row.row_number} to "${cell.old_value || '(empty)'}" (${baseLabel})`}
+                                    >
+                                      {revertingKey === cellRevKey ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <RotateCcw className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>
                           </td>

@@ -545,5 +545,567 @@ def test_amend_commit_and_force_push_and_revert_api(tmp_path: Path):
     assert push_resp.json()["result"]["force"] is True
 
 
+def test_visual_discard_pdf_regions_and_pages(tmp_path: Path):
+    from docgit.demo import _make_pdf
+    from docgit.partial_revert import revert_document_change
+    from docgit.visual_renderer import compute_visual_diff
+
+    p1 = _make_pdf_v1()
+    p2 = _make_pdf_v2()
+
+    vis = compute_visual_diff(p1, p2, "Enterprise_SLA.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis["available"] is True
+    assert vis["can_visual_discard"] is True
+    assert len(vis["pages"]) == 2
+    assert len(vis["pages"][0]["regions"]) >= 2
+    assert vis["pages"][0]["page_revert_target"]["kind"] == "pdf_page"
+
+    # 1. Discard ONLY the first visual region on Page 1
+    first_region = vis["pages"][0]["regions"][0]
+    assert first_region["revert_target"]["kind"] == "pdf_region"
+    assert 0 <= first_region["x_pct"] <= 100
+    assert 0 < first_region["w_pct"] <= 100
+
+    after_r0, summary = revert_document_change(p1, p2, "Enterprise_SLA.pdf", first_region["revert_target"])
+    assert "Page 1" in summary
+    vis_after_r0 = compute_visual_diff(p1, after_r0, "Enterprise_SLA.pdf", "HEAD", "WORKING", dpi=96)
+    assert len(vis_after_r0["pages"][0]["regions"]) == len(vis["pages"][0]["regions"]) - 1
+    # Page 2 must still be modified
+    assert vis_after_r0["pages"][1]["status"] == "modified"
+
+    # 2. Discard ALL remaining visual changes on Page 2 via page_revert_target
+    after_p2, p2_summary = revert_document_change(
+        p1, after_r0, "Enterprise_SLA.pdf", vis_after_r0["pages"][1]["page_revert_target"]
+    )
+    assert "Page 2" in p2_summary
+    vis_after_p2 = compute_visual_diff(p1, after_p2, "Enterprise_SLA.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_after_p2["pages"][1]["status"] == "equal"
+    assert vis_after_p2["pages"][0]["status"] == "modified"
+
+    # 3. Added page removal & deleted page restoration
+    pdf_2p = _make_pdf("Spec", [["Page 1 body"], ["Page 2 body"]])
+    pdf_3p = _make_pdf("Spec", [["Page 1 body"], ["Page 2 body"], ["Page 3 added"]])
+    vis_add = compute_visual_diff(pdf_2p, pdf_3p, "Spec.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_add["pages"][2]["status"] == "added"
+    removed_add, _ = revert_document_change(pdf_2p, pdf_3p, "Spec.pdf", vis_add["pages"][2]["page_revert_target"])
+    vis_removed = compute_visual_diff(pdf_2p, removed_add, "Spec.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_removed["total_pages"] == 2
+    assert vis_removed["changed_pages"] == 0
+
+    vis_del = compute_visual_diff(pdf_3p, pdf_2p, "Spec.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_del["pages"][2]["status"] == "deleted"
+    restored_del, _ = revert_document_change(pdf_3p, pdf_2p, "Spec.pdf", vis_del["pages"][2]["page_revert_target"])
+    vis_restored = compute_visual_diff(pdf_3p, restored_del, "Spec.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_restored["total_pages"] == 3
+    assert vis_restored["changed_pages"] == 0
+
+    # 4. End-to-end API flow: /api/visual/diff -> /api/revert-change -> /api/visual/diff
+    repo_dir = tmp_path / "pdf-visual-repo"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+    (repo_dir / "Enterprise_SLA.pdf").write_bytes(p1)
+    repo.stage()
+    repo.commit("Initial SLA v1")
+    (repo_dir / "Enterprise_SLA.pdf").write_bytes(p2)
+
+    app = create_app(repo_path=repo_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    v_resp = client.get("/api/visual/diff", params={"path": "Enterprise_SLA.pdf", "base": "HEAD", "compare": "WORKING", "dpi": 96})
+    assert v_resp.status_code == 200
+    v_data = v_resp.json()
+    assert v_data["can_visual_discard"] is True
+    target_region = v_data["pages"][0]["regions"][0]["revert_target"]
+
+    rev_resp = client.post(
+        "/api/revert-change",
+        json={"path": "Enterprise_SLA.pdf", "base": "HEAD", "target": target_region},
+    )
+    assert rev_resp.status_code == 200
+
+    v_after = client.get("/api/visual/diff", params={"path": "Enterprise_SLA.pdf", "base": "HEAD", "compare": "WORKING", "dpi": 96}).json()
+    assert len(v_after["pages"][0]["regions"]) == len(v_data["pages"][0]["regions"]) - 1
+
+
+def test_visual_target_resolver_docx_xlsx_pptx_and_batch_revert():
+    from docgit.demo import _make_docx_working, _make_xlsx_working
+    from docgit.partial_revert import revert_document_change
+    from docgit.visual_targets import VisualTargetResolver
+
+    # 1. Word (.docx): table cell, modified paragraph, and multi-block batch revert
+    d_base = _make_docx_v2()
+    d_work = _make_docx_working()
+    docx_res = VisualTargetResolver(d_base, d_work, "Q4_Launch_Plan.docx")
+    assert docx_res.supported is True
+
+    cell_matches = docx_res._match_docx_box_candidates(
+        "Nov 20, 2026",
+        "Nov 18, 2026",
+        "Partner Readiness Workshop Solutions Nov 20, 2026",
+        "Partner Readiness Workshop Solutions Nov 18, 2026",
+    )
+    assert len(cell_matches) == 1
+    assert cell_matches[0]["revert_target"]["kind"] == "docx_table_cell"
+
+    added_matches = docx_res._match_docx_box_candidates(
+        "",
+        "4. Post-Launch Review Conduct retrospective 14 days post-launch and publish adoption scorecard.",
+        "",
+        "4. Post-Launch Review Conduct retrospective 14 days post-launch and publish adoption scorecard.",
+    )
+    assert len(added_matches) == 2
+    batch_target = {
+        "kind": "batch",
+        "targets": [cell_matches[0]["revert_target"], *[m["revert_target"] for m in added_matches]],
+        "label": "Discarded visual changes on Page 1",
+    }
+    d_reverted, d_sum = revert_document_change(d_base, d_work, "Q4_Launch_Plan.docx", batch_target)
+    assert d_sum == "Discarded visual changes on Page 1"
+    d_extracted = extract_document(d_reverted, "Q4_Launch_Plan.docx")
+    assert not any("Post-Launch Review" in line for line in d_extracted.lines)
+    assert not any("retrospective 14 days" in line for line in d_extracted.lines)
+    assert any("Nov 20, 2026" in line for line in d_extracted.lines)
+    # Unselected edit ($152,500) must remain intact
+    assert any("$152,500" in line for line in d_extracted.lines)
+
+    # 2. Excel (.xlsx): single cell + added row batch revert
+    x_base = _make_xlsx_v2()
+    x_work = _make_xlsx_working()
+    xlsx_res = VisualTargetResolver(x_base, x_work, "Q4_Budget_Forecast.xlsx")
+    assert xlsx_res.supported is True
+    cell_targets, cell_label, cell_kind = xlsx_res._match_xlsx_box(
+        xlsx_res._xlsx_sheets,
+        "44000",
+        "46500",
+        "Cloud Infrastructure 28000 44000 DevOps Approved",
+        "Cloud Infrastructure 28000 46500 DevOps Approved",
+        0,
+    )
+    assert cell_kind == "sheet_cell"
+    assert cell_targets[0] == {"kind": "sheet_cell", "sheet": "Budget", "row": 2, "col": "C"}
+    assert "Budget!C2" in cell_label
+
+    # 3. PowerPoint (.pptx): batch revert on slide items
+    s1 = _make_pptx("Draft 1", ["Alpha", "Beta"], "$1.0M")
+    s2 = _make_pptx("Draft 2", ["Alpha", "Gamma"], "$1.5M")
+    pptx_res = VisualTargetResolver(s1, s2, "deck.pptx")
+    slide0_targets = [c["revert_target"] for c in pptx_res._pptx_items_by_slide[0]]
+    assert len(slide0_targets) >= 2
+    s_rev, _ = revert_document_change(
+        s1,
+        s2,
+        "deck.pptx",
+        {"kind": "batch", "targets": slide0_targets, "label": "Discarded Slide 1"},
+    )
+    s_extracted = extract_document(s_rev, "deck.pptx")
+    assert any("Draft 1" in line for line in s_extracted.lines)
+    assert any("$1.0M" in line for line in s_extracted.lines)
+    # Slide 2 ("Gamma") must remain untouched!
+    assert any("Gamma" in line for line in s_extracted.lines)
+
+
+def test_commit_branch_tree_and_checkout_commit(tmp_path: Path):
+    repo_dir = tmp_path / "tree-repo"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+
+    (repo_dir / "doc.md").write_text("v1 initial\n", encoding="utf-8")
+    repo.stage()
+    c1 = repo.commit("Initial v1")
+
+    (repo_dir / "doc.md").write_text("v2 main\n", encoding="utf-8")
+    repo.stage()
+    c2 = repo.commit("Update on main")
+
+    # Create a side branch from c1 (branching tree!)
+    repo.checkout_ref(c1["hash"])
+    repo.create_branch("feature/alt", checkout=True)
+    (repo_dir / "doc.md").write_text("v2 feature\n", encoding="utf-8")
+    repo.stage()
+    c3 = repo.commit("Update on feature branch")
+
+    # Return to main
+    repo.checkout_branch("main")
+
+    app = create_app(repo_path=repo_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    # All-branches commit log includes c1, c2 (main), and c3 (feature/alt)
+    res = client.get("/api/commits", params={"all_branches": "true"})
+    assert res.status_code == 200
+    data = res.json()
+    hashes = {c["hash"] for c in data["commits"]}
+    assert {c1["hash"], c2["hash"], c3["hash"]}.issubset(hashes)
+    assert data["head_hash"] == c2["hash"]
+    assert data["is_detached"] is False
+    c2_item = next(c for c in data["commits"] if c["hash"] == c2["hash"])
+    assert c2_item["is_head"] is True
+
+    # Double-click checkout of historical commit c1 via /api/checkout
+    co = client.post("/api/checkout", json={"target": c1["hash"]})
+    assert co.status_code == 200
+    co_data = co.json()
+    assert co_data["checkout"]["is_detached"] is True
+    assert co_data["checkout"]["head_hash"] == c1["hash"]
+    assert co_data["repo"]["is_detached"] is True
+    assert (repo_dir / "doc.md").read_text(encoding="utf-8") == "v1 initial\n"
+
+    # All-branches log STILL shows all 3 commits while detached at c1!
+    res_det = client.get("/api/commits", params={"all_branches": "true"}).json()
+    assert {c1["hash"], c2["hash"], c3["hash"]}.issubset({c["hash"] for c in res_det["commits"]})
+    assert next(c for c in res_det["commits"] if c["hash"] == c1["hash"])["is_head"] is True
+
+    # Checkout feature/alt branch
+    co_feat = client.post("/api/checkout", json={"target": "feature/alt"})
+    assert co_feat.status_code == 200
+    assert co_feat.json()["checkout"]["is_detached"] is False
+    assert co_feat.json()["checkout"]["branch"] == "feature/alt"
+    assert (repo_dir / "doc.md").read_text(encoding="utf-8") == "v2 feature\n"
+
+    # Dirty working tree safety: refuse checkout that would overwrite uncommitted doc changes
+    (repo_dir / "doc.md").write_text("uncommitted work\n", encoding="utf-8")
+    co_dirty = client.post("/api/checkout", json={"target": "main"})
+    assert co_dirty.status_code == 400
+    assert (repo_dir / "doc.md").read_text(encoding="utf-8") == "uncommitted work\n"
+
+
+def test_ui_disables_browser_translate(tmp_path: Path):
+    import json
+    from docgit.desktop import _disable_profile_translate
+
+    root = Path(__file__).resolve().parent.parent
+    for html_path in (root / "frontend" / "index.html", root / "docgit" / "static" / "index.html"):
+        html_text = html_path.read_text(encoding="utf-8")
+        assert 'translate="no"' in html_text
+        assert 'class="notranslate"' in html_text
+        assert '<meta name="google" content="notranslate" />' in html_text
+
+    # Fresh profile directory
+    profile_dir = tmp_path / "edge-profile"
+    _disable_profile_translate(profile_dir)
+    prefs_file = profile_dir / "Default" / "Preferences"
+    assert prefs_file.is_file()
+    data = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert data["translate"]["enabled"] is False
+
+    # Existing preferences preserved while overriding translate.enabled
+    prefs_file.write_text(
+        json.dumps({"browser": {"show_home_button": False}, "translate": {"enabled": True}}),
+        encoding="utf-8",
+    )
+    _disable_profile_translate(profile_dir)
+    updated = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert updated["browser"]["show_home_button"] is False
+    assert updated["translate"]["enabled"] is False
+
+
+def test_visual_renderer_batch_parallel_dedup_and_prewarm(tmp_path: Path, monkeypatch):
+    import time
+    import pymupdf
+    from docgit import visual_renderer as vr
+
+    # Isolate render cache to tmp_path so tests never pollute system temp cache
+    monkeypatch.setattr(vr, "RENDER_CACHE_ROOT", tmp_path / "render-cache")
+
+    def _make_multipage_pdf(lines_per_page: list[str]) -> bytes:
+        doc = pymupdf.open()
+        for text in lines_per_page:
+            page = doc.new_page(width=400, height=300)
+            page.insert_text((40, 80), text, fontsize=18)
+        data = doc.tobytes()
+        doc.close()
+        return data
+
+    # 1. Multi-page parallel diff + unchanged page PNG deduplication
+    base_pdf = _make_multipage_pdf(["Page 1 Same", "Page 2 Old Value", "Page 3 Same", "Page 4 Old"])
+    comp_pdf = _make_multipage_pdf(["Page 1 Same", "Page 2 New Value", "Page 3 Same", "Page 4 New"])
+
+    res = vr.compute_visual_diff(base_pdf, comp_pdf, "report.pdf", dpi=96)
+    assert res["available"] is True
+    assert res["total_pages"] == 4
+    assert res["changed_pages"] == 2
+    assert [p["status"] for p in res["pages"]] == ["equal", "modified", "equal", "modified"]
+
+    # Unchanged pages reuse 1 PNG URL for all 5 slots (no 5x redundant PNG writes)
+    p1_urls = res["pages"][0]["urls"]
+    assert len(set(p1_urls.values())) == 1
+    p3_urls = res["pages"][2]["urls"]
+    assert len(set(p3_urls.values())) == 1
+
+    # Changed pages have distinct clean/diff/overlay PNGs
+    p2_urls = res["pages"][1]["urls"]
+    assert len(set(p2_urls.values())) == 5
+    diff_dir = vr.RENDER_CACHE_ROOT / "diffs" / res["cache_key"]
+    assert (diff_dir / "p1_base.png").exists()
+    assert not (diff_dir / "p1_overlay.png").exists()
+    assert (diff_dir / "p2_overlay.png").exists()
+
+    # 2. Batch MS Office COM export deduplicates identical inputs & launches Excel only once
+    com_calls: list[tuple[str, int]] = []
+
+    def _fake_mso_batch(jobs, kind):
+        com_calls.append((kind, len(jobs)))
+        succeeded = {}
+        for inp, out in jobs:
+            out.write_bytes(base_pdf)
+            succeeded[inp] = out
+        return succeeded, ""
+
+    monkeypatch.setattr(vr, "find_libreoffice", lambda: None)
+    monkeypatch.setattr(vr, "find_ms_office", lambda: {"word": None, "excel": "C:\\EXCEL.EXE", "powerpoint": None})
+    monkeypatch.setattr(vr, "_convert_batch_via_ms_office", _fake_mso_batch)
+
+    b1 = b"excel-version-1"
+    b2 = b"excel-version-2"
+    batch_out = vr.convert_batch_to_pdf_bytes([(b1, "a.xlsx"), (b2, "a.xlsx"), (b1, "copy.xlsx")])
+    assert len(com_calls) == 1
+    assert com_calls[0] == ("excel", 2)  # 2 unique SHAs in 1 single COM session!
+    assert all(pdf == base_pdf and eng == "ms_office (excel)" and err is None for pdf, eng, err in batch_out)
+
+    # Second call hits disk cache with 0 COM launches
+    batch_cached = vr.convert_batch_to_pdf_bytes([(b1, "a.xlsx"), (b2, "a.xlsx")])
+    assert len(com_calls) == 1
+    assert all(pdf == base_pdf for pdf, _eng, _err in batch_cached)
+
+    # 3. Background VisualPrewarmer caches changed PDFs automatically
+    repo_dir = tmp_path / "prewarm-repo"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+    (repo_dir / "spec.pdf").write_bytes(base_pdf)
+    repo.stage()
+    repo.commit("Initial PDF")
+    (repo_dir / "spec.pdf").write_bytes(comp_pdf)
+
+    st = repo.get_status()
+    assert not vr.is_visual_diff_cached(base_pdf, comp_pdf, "spec.pdf", dpi=120)
+    prewarmer = vr.VisualPrewarmer()
+    try:
+        prewarmer.schedule(repo, st["changes"])
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if vr.is_visual_diff_cached(base_pdf, comp_pdf, "spec.pdf", dpi=120):
+                break
+            time.sleep(0.1)
+        assert vr.is_visual_diff_cached(base_pdf, comp_pdf, "spec.pdf", dpi=120)
+    finally:
+        prewarmer.stop()
+
+
+def test_partial_stage_unstage_word_line_cell_and_docx(tmp_path: Path):
+    import io
+    import openpyxl
+
+    repo_dir = tmp_path / "partial-stage-repo"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+
+    # 1. Seed text file + Excel workbook
+    txt_file = repo_dir / "notes.md"
+    txt_file.write_text("Alpha beta gamma\nLine two original\nLine three original\n", encoding="utf-8")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Budget"
+    ws["A1"] = "Item"
+    ws["B1"] = "Cost"
+    ws["A2"] = "Cloud"
+    ws["B2"] = 100
+    ws["A3"] = "Support"
+    ws["B3"] = 50
+    xlsx_file = repo_dir / "budget.xlsx"
+    wb.save(xlsx_file)
+    wb.close()
+
+    repo.stage()
+    repo.commit("Initial documents")
+
+    # Modify two words on line 1 AND line 2 of notes.md
+    txt_file.write_text("ALPHA beta GAMMA\nLine two updated\nLine three original\n", encoding="utf-8")
+
+    # Modify two cells (B2 and B3) in budget.xlsx
+    wb2 = openpyxl.load_workbook(xlsx_file)
+    wb2["Budget"]["B2"] = 250
+    wb2["Budget"]["B3"] = 99
+    wb2.save(xlsx_file)
+    wb2.close()
+
+    app = create_app(repo_path=repo_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    # --- A. Word-level partial stage & unstage on notes.md ---
+    diff_res = client.get("/api/diff", params={"path": "notes.md", "base": "HEAD", "compare": "WORKING"}).json()
+    row0 = diff_res["side_by_side"][0]
+    add_spans = [sp for sp in row0["right_spans"] if sp["kind"] == "add" and "op_index" in sp]
+    assert len(add_spans) == 2  # "ALPHA" and "GAMMA"
+    first_word_op = add_spans[0]["op_index"]
+
+    stg_word = client.post(
+        "/api/stage-change",
+        json={
+            "path": "notes.md",
+            "target": {"kind": "text_word", "left_line": 1, "right_line": 1, "op_index": first_word_op},
+        },
+    )
+    assert stg_word.status_code == 200
+    notes_ch = next(c for c in stg_word.json()["repo"]["changes"] if c["path"] == "notes.md")
+    assert notes_ch["staged"] is True
+    assert notes_ch["unstaged"] is True
+    assert notes_ch["staged_status"] == "modified"
+    assert notes_ch["unstaged_status"] == "modified"
+
+    # Index now has ONLY "ALPHA" staged, while "GAMMA" and line 2 remain unstaged!
+    staged_text = repo.read_file_at_ref("notes.md", "STAGED").decode("utf-8")
+    assert staged_text.splitlines()[0] == "ALPHA beta gamma"
+    assert staged_text.splitlines()[1] == "Line two original"
+
+    # Unstage just that word from STAGED -> STAGED matches HEAD again!
+    staged_diff = client.get("/api/diff", params={"path": "notes.md", "base": "HEAD", "compare": "STAGED"}).json()
+    staged_op = next(sp["op_index"] for sp in staged_diff["side_by_side"][0]["right_spans"] if sp["kind"] == "add")
+    unstg_word = client.post(
+        "/api/unstage-change",
+        json={
+            "path": "notes.md",
+            "target": {"kind": "text_word", "left_line": 1, "right_line": 1, "op_index": staged_op},
+        },
+    )
+    assert unstg_word.status_code == 200
+    notes_ch2 = next(c for c in unstg_word.json()["repo"]["changes"] if c["path"] == "notes.md")
+    assert notes_ch2["staged"] is False
+    assert notes_ch2["unstaged"] is True
+
+    # --- B. Line-level partial stage on an untracked file ---
+    untracked = repo_dir / "draft.txt"
+    untracked.write_text("First line\nSecond line\n", encoding="utf-8")
+    u_diff = client.get("/api/diff", params={"path": "draft.txt", "base": "EMPTY", "compare": "WORKING"}).json()
+    line1_target = u_diff["side_by_side"][0]["revert_target"]
+    stg_line = client.post("/api/stage-change", json={"path": "draft.txt", "target": line1_target})
+    assert stg_line.status_code == 200
+    draft_ch = next(c for c in stg_line.json()["repo"]["changes"] if c["path"] == "draft.txt")
+    assert draft_ch["staged"] is True
+    assert draft_ch["unstaged"] is True
+    assert draft_ch["staged_status"] == "added"
+    assert repo.read_file_at_ref("draft.txt", "STAGED").decode("utf-8").strip() == "First line"
+
+    # --- C. Excel cell-level partial stage + commit staged only ---
+    stg_cell = client.post(
+        "/api/stage-change",
+        json={"path": "budget.xlsx", "target": {"kind": "sheet_cell", "sheet": "Budget", "row": 2, "col": "B"}},
+    )
+    assert stg_cell.status_code == 200
+    xlsx_ch = next(c for c in stg_cell.json()["repo"]["changes"] if c["path"] == "budget.xlsx")
+    assert xlsx_ch["staged"] is True
+    assert xlsx_ch["unstaged"] is True
+
+    # Verify STAGED workbook has B2=250 (staged) and B3=50 (still base!)
+    staged_wb = openpyxl.load_workbook(io.BytesIO(repo.read_file_at_ref("budget.xlsx", "STAGED")))
+    assert staged_wb["Budget"]["B2"].value == 250
+    assert staged_wb["Budget"]["B3"].value == 50
+    staged_wb.close()
+
+    # Commit ONLY staged changes (stage_all=False)
+    commit_res = client.post("/api/commit", json={"message": "Stage only B2 and line 1", "stage_all": False})
+    assert commit_res.status_code == 200
+
+    # After commit: HEAD has B2=250, B3=50, while WORKING still has B3=99 as unstaged!
+    head_wb = openpyxl.load_workbook(io.BytesIO(repo.read_file_at_ref("budget.xlsx", "HEAD")))
+    assert head_wb["Budget"]["B2"].value == 250
+    assert head_wb["Budget"]["B3"].value == 50
+    head_wb.close()
+
+    remaining_xlsx = next(c for c in commit_res.json()["repo"]["changes"] if c["path"] == "budget.xlsx")
+    assert remaining_xlsx["staged"] is False
+    assert remaining_xlsx["unstaged"] is True
+
+
+def test_docx_word_level_stage_does_not_stage_other_edits_in_same_paragraph(tmp_path: Path):
+    import io
+    from docx import Document
+    from docgit.visual_targets import VisualTargetResolver
+
+    def _make_plan_docx(goal_text: str) -> bytes:
+        doc = Document()
+        doc.add_heading("Q4 Product Launch Plan", level=1)
+        p = doc.add_paragraph()
+        r1 = p.add_run("Primary goal: ")
+        r1.bold = True
+        p.add_run(goal_text)
+        buf = io.BytesIO()
+        doc.save(buf)
+        return buf.getvalue()
+
+    base_docx = _make_plan_docx("onboard 75 enterprise pilot teams in the first 60 days.")
+    work_docx = _make_plan_docx("onboard $8 enterprise pilot teams in the first 90 days.")
+
+    # 1. VisualTargetResolver narrows a visual box around "$8" to ONLY that docx_word opcode!
+    resolver = VisualTargetResolver(base_docx, work_docx, "Q4_Launch_Plan.docx")
+    para_cand = next(c for c in resolver._docx_text_cands if "enterprise pilot teams" in c["new_text"])
+    narrowed = resolver._narrow_docx_candidate_to_word(para_cand, "onboard 75", "onboard $8")
+    assert narrowed["revert_target"]["kind"] == "docx_word"
+    assert len(narrowed["revert_target"]["op_indices"]) == 1
+    assert "$8" in narrowed["label"]
+    assert "90" not in narrowed["label"]
+
+    # 2. Staging that visual region via /api/stage-change stages ONLY "$8", leaving "90" unstaged!
+    repo_dir = tmp_path / "docx-word-repo"
+    repo = DocGitRepo(repo_dir)
+    repo.init()
+    plan_path = repo_dir / "Q4_Launch_Plan.docx"
+    plan_path.write_bytes(base_docx)
+    repo.stage()
+    repo.commit("Base launch plan")
+    plan_path.write_bytes(work_docx)
+
+    app = create_app(repo_path=repo_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    stg_res = client.post(
+        "/api/stage-change",
+        json={"path": "Q4_Launch_Plan.docx", "target": narrowed["revert_target"]},
+    )
+    assert stg_res.status_code == 200
+    ch = next(c for c in stg_res.json()["repo"]["changes"] if c["path"] == "Q4_Launch_Plan.docx")
+    assert ch["staged"] is True
+    assert ch["unstaged"] is True
+
+    # Verify STAGED docx has "$8" AND still has "60 days" (NOT "90 days") AND preserves bold run!
+    staged_doc = Document(io.BytesIO(repo.read_file_at_ref("Q4_Launch_Plan.docx", "STAGED")))
+    staged_para = staged_doc.paragraphs[1]
+    assert staged_para.text == "Primary goal: onboard $8 enterprise pilot teams in the first 60 days."
+    assert staged_para.runs[0].bold is True
+
+    # Verify WORKING docx still untouched
+    work_doc = Document(io.BytesIO(plan_path.read_bytes()))
+    assert work_doc.paragraphs[1].text == "Primary goal: onboard $8 enterprise pilot teams in the first 90 days."
+
+    # 3. Unstaging "$8" from STAGED restores STAGED back to HEAD byte-for-byte (NO phantom staged entry!)
+    unstg_res = client.post(
+        "/api/unstage-change",
+        json={"path": "Q4_Launch_Plan.docx", "target": narrowed["revert_target"]},
+    )
+    assert unstg_res.status_code == 200
+    assert unstg_res.headers.get("cache-control", "").startswith("no-store")
+    ch_after_unstg = next(c for c in unstg_res.json()["repo"]["changes"] if c["path"] == "Q4_Launch_Plan.docx")
+    assert ch_after_unstg["staged"] is False
+    assert ch_after_unstg["unstaged"] is True
+    staged_doc2 = Document(io.BytesIO(repo.read_file_at_ref("Q4_Launch_Plan.docx", "STAGED")))
+    assert staged_doc2.paragraphs[1].text == "Primary goal: onboard 75 enterprise pilot teams in the first 60 days."
+
+    # 4. Staging BOTH edits leaves zero phantom unstaged entry!
+    stg_all_res = client.post(
+        "/api/stage-change",
+        json={"path": "Q4_Launch_Plan.docx", "target": para_cand["revert_target"]},
+    )
+    assert stg_all_res.status_code == 200
+    ch_after_stg_all = next(c for c in stg_all_res.json()["repo"]["changes"] if c["path"] == "Q4_Launch_Plan.docx")
+    assert ch_after_stg_all["staged"] is True
+    assert ch_after_stg_all["unstaged"] is False
+
+
+
+
+
+
+
+
 
 

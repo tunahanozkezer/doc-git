@@ -9,6 +9,8 @@ export interface ChangeItem {
   index_status: string
   worktree_status: string
   status: 'modified' | 'added' | 'untracked' | 'deleted' | 'renamed'
+  staged_status?: 'modified' | 'added' | 'deleted' | 'renamed' | null
+  unstaged_status?: 'modified' | 'untracked' | 'deleted' | null
   staged: boolean
   unstaged: boolean
   size_bytes: number
@@ -64,6 +66,7 @@ export interface CommitInfo {
   refs: string[]
   parents: string[]
   parent: string | null
+  is_head?: boolean
   files: CommitFile[]
 }
 
@@ -78,6 +81,8 @@ export interface RepoStatus {
   path: string
   name?: string
   branch: string
+  head_hash?: string | null
+  is_detached?: boolean
   has_commits: boolean
   upstream: string | null
   ahead: number
@@ -99,6 +104,7 @@ export type RevertTarget =
       base_body_index?: number | null
       compare_body_index?: number | null
       insert_before_compare_body_index?: number | null
+      insert_before_base_body_index?: number | null
       block_kind?: string
     }
   | {
@@ -113,6 +119,13 @@ export type RevertTarget =
       base_body_index: number
       compare_body_index: number
       row_index: number
+    }
+  | {
+      kind: 'docx_word'
+      base_body_index: number
+      compare_body_index: number
+      op_indices: number[]
+      block_kind?: string
     }
   | {
       kind: 'pptx_item'
@@ -133,6 +146,13 @@ export type RevertTarget =
       left_line?: number | null
       right_line?: number | null
       insert_before_right_line?: number | null
+      insert_before_left_line?: number | null
+    }
+  | {
+      kind: 'text_word'
+      left_line: number
+      right_line: number
+      op_index: number
     }
   | {
       kind: 'text_hunk'
@@ -141,10 +161,27 @@ export type RevertTarget =
       compare_start: number
       compare_end: number
     }
+  | {
+      kind: 'pdf_page'
+      action: 'modified' | 'added' | 'deleted'
+      page_index: number
+    }
+  | {
+      kind: 'pdf_region'
+      page_index: number
+      rect: [number, number, number, number]
+      label?: string
+    }
+  | {
+      kind: 'batch'
+      targets: RevertTarget[]
+      label?: string
+    }
 
 export interface TextSpan {
   kind: 'equal' | 'add' | 'del'
   text: string
+  op_index?: number
 }
 
 export interface SideBySideRow {
@@ -233,6 +270,19 @@ export interface DiffPayload {
   sheet_diffs: SheetDiff[] | null
 }
 
+export interface VisualRegionDiff {
+  id: string
+  index: number
+  bbox: [number, number, number, number]
+  x_pct: number
+  y_pct: number
+  w_pct: number
+  h_pct: number
+  label: string
+  kind: string
+  revert_target?: RevertTarget | null
+}
+
 export interface VisualPageDiff {
   page: number
   status: 'equal' | 'modified' | 'added' | 'deleted'
@@ -243,6 +293,8 @@ export interface VisualPageDiff {
   height: number
   base_exists: boolean
   compare_exists: boolean
+  regions?: VisualRegionDiff[]
+  page_revert_target?: RevertTarget | null
   urls: {
     base_clean: string
     compare_clean: string
@@ -254,6 +306,7 @@ export interface VisualPageDiff {
 
 export interface VisualDiffPayload {
   available: boolean
+  can_visual_discard?: boolean
   reason?: string
   cache_key?: string
   filename?: string
@@ -310,6 +363,14 @@ export interface RichHtmlBlock {
   inline_html: string
   revert_target?: RevertTarget | null
   table_diff?: RichTableDiff | null
+  word_spans?: {
+    tag: string
+    level?: number | null
+    bullet?: boolean
+    left_spans: TextSpan[]
+    right_spans: TextSpan[]
+    inline_spans: TextSpan[]
+  } | null
 }
 
 export interface RichHtmlDiffPayload {
