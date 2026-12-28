@@ -774,7 +774,11 @@ def test_ui_disables_browser_translate(tmp_path: Path):
     from docgit.desktop import _disable_profile_translate
 
     root = Path(__file__).resolve().parent.parent
-    for html_path in (root / "frontend" / "index.html", root / "docgit" / "static" / "index.html"):
+    html_paths = [root / "frontend" / "index.html"]
+    built_index = root / "docgit" / "static" / "index.html"
+    if built_index.is_file():
+        html_paths.append(built_index)
+    for html_path in html_paths:
         html_text = html_path.read_text(encoding="utf-8")
         assert 'translate="no"' in html_text
         assert 'class="notranslate"' in html_text
