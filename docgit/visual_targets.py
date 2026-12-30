@@ -469,6 +469,7 @@ class VisualTargetResolver:
         dpi: int,
         base_pdf_page: Any | None,
         comp_pdf_page: Any | None,
+        region_pairs: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Return (regions_metadata, page_revert_target) for a rendered page."""
         page_num = page_index + 1
@@ -479,38 +480,75 @@ class VisualTargetResolver:
 
         if self.ext == ".pdf":
             return self._resolve_pdf_page(
-                page_index, page_num, status, boxes, img_w, img_h, zoom, base_pdf_page, comp_pdf_page
+                page_index,
+                page_num,
+                status,
+                boxes,
+                img_w,
+                img_h,
+                zoom,
+                base_pdf_page,
+                comp_pdf_page,
+                region_pairs=region_pairs,
             )
 
         if self.ext == ".docx":
             return self._resolve_docx_page(
-                page_index, page_num, boxes, img_w, img_h, zoom, base_pdf_page, comp_pdf_page
+                page_index,
+                page_num,
+                boxes,
+                img_w,
+                img_h,
+                zoom,
+                base_pdf_page,
+                comp_pdf_page,
+                region_pairs=region_pairs,
             )
 
         if self.ext in (".xlsx", ".xlsm"):
             return self._resolve_xlsx_page(
-                page_index, page_num, boxes, img_w, img_h, zoom, base_pdf_page, comp_pdf_page
+                page_index,
+                page_num,
+                boxes,
+                img_w,
+                img_h,
+                zoom,
+                base_pdf_page,
+                comp_pdf_page,
+                region_pairs=region_pairs,
             )
 
         if self.ext == ".pptx":
             return self._resolve_pptx_page(
-                page_index, page_num, boxes, img_w, img_h, zoom, base_pdf_page, comp_pdf_page
+                page_index,
+                page_num,
+                boxes,
+                img_w,
+                img_h,
+                zoom,
+                base_pdf_page,
+                comp_pdf_page,
+                region_pairs=region_pairs,
             )
 
         # Fallback metadata-only regions for non-revertable visual formats (e.g. .odt/.rtf)
-        regions = [
-            self._make_region(
-                page_num=page_num,
-                r_idx=r_idx,
-                box=box,
-                img_w=img_w,
-                img_h=img_h,
-                label=f"Changed region {r_idx + 1}",
-                kind="region",
-                revert_target=None,
+        regions = []
+        for r_idx, box in enumerate(boxes):
+            rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
+            regions.append(
+                self._make_region(
+                    page_num=page_num,
+                    r_idx=r_idx,
+                    box=box,
+                    img_w=img_w,
+                    img_h=img_h,
+                    label=f"Changed region {r_idx + 1}",
+                    kind="region",
+                    revert_target=None,
+                    base_box=rp["base_box"] if rp else box,
+                    comp_box=rp["comp_box"] if rp else box,
+                )
             )
-            for r_idx, box in enumerate(boxes)
-        ]
         return regions, None
 
     def _make_region(
@@ -523,11 +561,24 @@ class VisualTargetResolver:
         label: str,
         kind: str,
         revert_target: dict[str, Any] | None,
+        base_box: tuple[int, int, int, int] | None = None,
+        comp_box: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
-        x0, y0, x1, y1 = box
+        primary = comp_box or box
+        x0, y0, x1, y1 = primary
         w = max(1, img_w)
         h = max(1, img_h)
-        return {
+        if base_box is not None and comp_box is not None:
+            side = "both"
+        elif comp_box is not None:
+            side = "compare"
+        elif base_box is not None:
+            side = "base"
+        else:
+            side = "both"
+            base_box = box
+
+        item: dict[str, Any] = {
             "id": f"p{page_num}-r{r_idx + 1}",
             "index": r_idx,
             "bbox": [int(x0), int(y0), int(x1), int(y1)],
@@ -535,10 +586,19 @@ class VisualTargetResolver:
             "y_pct": round((y0 / h) * 100.0, 3),
             "w_pct": round(((x1 - x0) / w) * 100.0, 3),
             "h_pct": round(((y1 - y0) / h) * 100.0, 3),
+            "side": side,
             "label": label,
             "kind": kind,
             "revert_target": revert_target,
         }
+        if base_box is not None:
+            bx0, by0, bx1, by1 = base_box
+            item["base_bbox"] = [int(bx0), int(by0), int(bx1), int(by1)]
+            item["base_x_pct"] = round((bx0 / w) * 100.0, 3)
+            item["base_y_pct"] = round((by0 / h) * 100.0, 3)
+            item["base_w_pct"] = round(((bx1 - bx0) / w) * 100.0, 3)
+            item["base_h_pct"] = round(((by1 - by0) / h) * 100.0, 3)
+        return item
 
     def _box_to_pdf_rect(
         self,
@@ -570,6 +630,7 @@ class VisualTargetResolver:
         zoom: float,
         base_pdf_page: Any | None,
         comp_pdf_page: Any | None,
+        region_pairs: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         page_target: dict[str, Any] = {
             "kind": "pdf_page",
@@ -589,19 +650,48 @@ class VisualTargetResolver:
         ref_page = comp_pdf_page or base_pdf_page
         regions: list[dict[str, Any]] = []
         for r_idx, box in enumerate(boxes):
-            rect = self._box_to_pdf_rect(box, zoom, ref_page, margin=0.0)
-            clip_text_rect = self._box_to_pdf_rect(box, zoom, ref_page, margin=2.0)
-            b_txt = _extract_pdf_clip_text(base_pdf_page, clip_text_rect)
-            c_txt = _extract_pdf_clip_text(comp_pdf_page, clip_text_rect)
-            label = _format_change_label(b_txt, c_txt, f"Visual region {r_idx + 1}")
+            rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
+            b_box = rp["base_box"] if rp is not None else box
+            c_box = rp["comp_box"] if rp is not None else box
+            is_shifted_pair = rp is not None and b_box != c_box
+
+            clip_margin = 0.5 if rp is not None else 2.0
+            b_txt = (
+                _extract_pdf_clip_text(
+                    base_pdf_page, self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=clip_margin)
+                )
+                if b_box is not None
+                else ""
+            )
+            c_txt = (
+                _extract_pdf_clip_text(
+                    comp_pdf_page, self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=clip_margin)
+                )
+                if c_box is not None
+                else ""
+            )
+            fallback = (
+                "Removed image"
+                if (rp and rp.get("is_image") and c_box is None)
+                else "Added image"
+                if (rp and rp.get("is_image") and b_box is None)
+                else f"Visual region {r_idx + 1}"
+            )
+            label = _format_change_label(b_txt, c_txt, fallback)
+            rect = self._box_to_pdf_rect(c_box or box, zoom, ref_page, margin=0.0)
             if ref_page is not None:
                 rect = rect & ref_page.rect
-            target = {
-                "kind": "pdf_region",
-                "page_index": page_index,
-                "rect": [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)],
-                "label": label,
-            }
+            # Only offer coordinate-stamp pdf_region revert when base & compare align at the same rect
+            target = (
+                {
+                    "kind": "pdf_region",
+                    "page_index": page_index,
+                    "rect": [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)],
+                    "label": label,
+                }
+                if not is_shifted_pair
+                else None
+            )
             regions.append(
                 self._make_region(
                     page_num,
@@ -610,8 +700,10 @@ class VisualTargetResolver:
                     img_w,
                     img_h,
                     label=label,
-                    kind="pdf_region",
+                    kind="pdf_region" if target is not None else "region",
                     revert_target=target,
+                    base_box=b_box,
+                    comp_box=c_box,
                 )
             )
         return regions, page_target
@@ -706,6 +798,7 @@ class VisualTargetResolver:
         zoom: float,
         base_pdf_page: Any | None,
         comp_pdf_page: Any | None,
+        region_pairs: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         import pymupdf
 
@@ -718,14 +811,32 @@ class VisualTargetResolver:
         page_targets: list[dict[str, Any]] = []
 
         for r_idx, box in enumerate(boxes):
-            pdf_rect = self._box_to_pdf_rect(box, zoom, ref_page, margin=3.0)
-            box_tuple = (pdf_rect.x0, pdf_rect.y0, pdf_rect.x1, pdf_rect.y1)
-            b_txt = _extract_pdf_clip_text(base_pdf_page, pdf_rect)
-            c_txt = _extract_pdf_clip_text(comp_pdf_page, pdf_rect)
+            rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
+            b_box = rp["base_box"] if rp is not None else box
+            c_box = rp["comp_box"] if rp is not None else box
+            margin = 0.5 if rp is not None else 3.0
+
+            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
+            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
+            c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
 
             # Check if this visual region corresponds to an embedded image / chart
-            img_overlap = max((_rect_overlap_ratio(box_tuple, ir) for ir in all_img_rects), default=0.0)
-            if img_overlap >= 0.35 and self._docx_image_cands:
+            check_rect = c_rect or b_rect
+            img_overlap = (
+                max(
+                    (
+                        _rect_overlap_ratio(
+                            (check_rect.x0, check_rect.y0, check_rect.x1, check_rect.y1), ir
+                        )
+                        for ir in all_img_rects
+                    ),
+                    default=0.0,
+                )
+                if check_rect is not None
+                else 0.0
+            )
+            if (img_overlap >= 0.35 or (rp and rp.get("is_image"))) and self._docx_image_cands:
                 chosen_img = next(
                     (im for im in self._docx_image_cands if im["id"] not in self._docx_used_images),
                     self._docx_image_cands[0],
@@ -743,17 +854,23 @@ class VisualTargetResolver:
                         label=chosen_img["label"],
                         kind="image",
                         revert_target=target,
+                        base_box=b_box,
+                        comp_box=c_box,
                     )
                 )
                 continue
 
-            # Horizontal line strip for extra context
-            if ref_page is not None:
-                strip_rect = pymupdf.Rect(ref_page.rect.x0, pdf_rect.y0, ref_page.rect.x1, pdf_rect.y1)
+            # Horizontal line strip for extra context (using each side's own Y coordinates!)
+            if b_rect is not None and base_pdf_page is not None:
+                b_strip = pymupdf.Rect(base_pdf_page.rect.x0, b_rect.y0, base_pdf_page.rect.x1, b_rect.y1)
+                s_base = _extract_pdf_clip_text(base_pdf_page, b_strip)
             else:
-                strip_rect = pdf_rect
-            s_base = _extract_pdf_clip_text(base_pdf_page, strip_rect)
-            s_comp = _extract_pdf_clip_text(comp_pdf_page, strip_rect)
+                s_base = ""
+            if c_rect is not None and comp_pdf_page is not None:
+                c_strip = pymupdf.Rect(comp_pdf_page.rect.x0, c_rect.y0, comp_pdf_page.rect.x1, c_rect.y1)
+                s_comp = _extract_pdf_clip_text(comp_pdf_page, c_strip)
+            else:
+                s_comp = ""
 
             matched = self._match_docx_box_candidates(b_txt, c_txt, s_base, s_comp)
             if matched:
@@ -782,6 +899,8 @@ class VisualTargetResolver:
                     label=label,
                     kind=kind,
                     revert_target=combined,
+                    base_box=b_box,
+                    comp_box=c_box,
                 )
             )
 
@@ -945,6 +1064,7 @@ class VisualTargetResolver:
         zoom: float,
         base_pdf_page: Any | None,
         comp_pdf_page: Any | None,
+        region_pairs: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         import pymupdf
 
@@ -977,16 +1097,50 @@ class VisualTargetResolver:
         page_targets: list[dict[str, Any]] = []
 
         for r_idx, box in enumerate(boxes):
-            pdf_rect = self._box_to_pdf_rect(box, zoom, ref_page, margin=3.0)
-            b_txt = _extract_pdf_clip_text(base_pdf_page, pdf_rect)
-            c_txt = _extract_pdf_clip_text(comp_pdf_page, pdf_rect)
+            rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
+            b_box = rp["base_box"] if rp is not None else box
+            c_box = rp["comp_box"] if rp is not None else box
+            margin = 0.5 if rp is not None else 3.0
 
-            if ref_page is not None:
-                strip_rect = pymupdf.Rect(ref_page.rect.x0, pdf_rect.y0, ref_page.rect.x1, pdf_rect.y1)
+            if rp and rp.get("is_image"):
+                label = (
+                    "Removed image"
+                    if c_box is None
+                    else "Added image"
+                    if b_box is None
+                    else "Updated image"
+                )
+                regions.append(
+                    self._make_region(
+                        page_num,
+                        r_idx,
+                        box,
+                        img_w,
+                        img_h,
+                        label=label,
+                        kind="image",
+                        revert_target=None,
+                        base_box=b_box,
+                        comp_box=c_box,
+                    )
+                )
+                continue
+
+            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
+            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
+            c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
+
+            if b_rect is not None and base_pdf_page is not None:
+                b_strip = pymupdf.Rect(base_pdf_page.rect.x0, b_rect.y0, base_pdf_page.rect.x1, b_rect.y1)
+                s_base = _extract_pdf_clip_text(base_pdf_page, b_strip)
             else:
-                strip_rect = pdf_rect
-            s_base = _extract_pdf_clip_text(base_pdf_page, strip_rect)
-            s_comp = _extract_pdf_clip_text(comp_pdf_page, strip_rect)
+                s_base = ""
+            if c_rect is not None and comp_pdf_page is not None:
+                c_strip = pymupdf.Rect(comp_pdf_page.rect.x0, c_rect.y0, comp_pdf_page.rect.x1, c_rect.y1)
+                s_comp = _extract_pdf_clip_text(comp_pdf_page, c_strip)
+            else:
+                s_comp = ""
 
             matched_targets, label, kind = self._match_xlsx_box(
                 active_sheets, b_txt, c_txt, s_base, s_comp, r_idx
@@ -1003,6 +1157,8 @@ class VisualTargetResolver:
                     label=label,
                     kind=kind,
                     revert_target=combined,
+                    base_box=b_box,
+                    comp_box=c_box,
                 )
             )
 
@@ -1025,7 +1181,7 @@ class VisualTargetResolver:
         strip_toks = _tokens(strip_base) | _tokens(strip_comp)
 
         matched_cells: list[tuple[float, dict[str, Any]]] = []
-        matched_whole_rows: list[dict[str, Any]] = []
+        matched_whole_rows: list[tuple[float, dict[str, Any]]] = []
 
         for sh in sheets:
             for row in sh["changed_rows"]:
@@ -1044,10 +1200,20 @@ class VisualTargetResolver:
                     nv_num = _norm_num(cell["new_value"])
 
                     hit_old = bool(
-                        ov and ((ov in bb_n) or (ov_num and ov_num in bb_num))
+                        ov
+                        and (
+                            (ov in bb_n)
+                            or (len(bb_n) >= 12 and bb_n in ov)
+                            or (ov_num and ov_num in bb_num)
+                        )
                     )
                     hit_new = bool(
-                        nv and ((nv in bc_n) or (nv_num and nv_num in bc_num))
+                        nv
+                        and (
+                            (nv in bc_n)
+                            or (len(bc_n) >= 12 and bc_n in nv)
+                            or (nv_num and nv_num in bc_num)
+                        )
                     )
 
                     status = cell["status"]
@@ -1069,18 +1235,35 @@ class VisualTargetResolver:
                 # If an entire added/deleted row matched most of its cells in this box, prefer sheet_row
                 if (
                     row["status"] in ("add", "del")
-                    and len(row_cell_hits) >= max(2, len(row["cells"]) - 1)
+                    and len(row_cell_hits) >= max(2, int(len(row["cells"]) * 0.65))
+                    and row_ctx_overlap >= 0.55
                 ):
-                    matched_whole_rows.append(row)
+                    row_sc = row_ctx_overlap * 4.0 + (len(row_cell_hits) / max(1, len(row["cells"]))) * 2.0
+                    matched_whole_rows.append((row_sc, row))
                 else:
                     matched_cells.extend(row_cell_hits)
 
-        if matched_whole_rows and not matched_cells:
-            targets = [r["revert_target"] for r in matched_whole_rows]
+        if matched_whole_rows:
+            matched_whole_rows.sort(key=lambda x: x[0], reverse=True)
+            best_row_sc = matched_whole_rows[0][0]
+            chosen_rows = [r for sc, r in matched_whole_rows if sc >= max(3.5, best_row_sc * 0.85)]
+            # If a single row matched cleanly with high context overlap, don't mix in stray shared-value cells from other rows
+            if chosen_rows and best_row_sc >= 4.5:
+                targets = [r["revert_target"] for r in chosen_rows]
+                label = (
+                    f"{chosen_rows[0]['sheet']} row {chosen_rows[0]['row']}"
+                    if len(chosen_rows) == 1
+                    else f"{len(chosen_rows)} spreadsheet rows"
+                )
+                return targets, label, "sheet_row"
+
+        whole_row_objs = [r for _, r in matched_whole_rows]
+        if whole_row_objs and not matched_cells:
+            targets = [r["revert_target"] for r in whole_row_objs]
             label = (
-                f"{matched_whole_rows[0]['sheet']} row {matched_whole_rows[0]['row']}"
-                if len(matched_whole_rows) == 1
-                else f"{len(matched_whole_rows)} spreadsheet rows"
+                f"{whole_row_objs[0]['sheet']} row {whole_row_objs[0]['row']}"
+                if len(whole_row_objs) == 1
+                else f"{len(whole_row_objs)} spreadsheet rows"
             )
             return targets, label, "sheet_row"
 
@@ -1089,7 +1272,7 @@ class VisualTargetResolver:
             best_sc = matched_cells[0][0]
             # Keep cells that clearly belong to this box (and any whole rows also inside the box)
             chosen_cells = [c for sc, c in matched_cells if sc >= max(2.0, best_sc * 0.72)]
-            targets = [r["revert_target"] for r in matched_whole_rows] + [c["revert_target"] for c in chosen_cells]
+            targets = [r["revert_target"] for r in whole_row_objs] + [c["revert_target"] for c in chosen_cells]
             if len(targets) == 1 and chosen_cells:
                 return targets, chosen_cells[0]["label"], "sheet_cell"
             return (
@@ -1110,6 +1293,7 @@ class VisualTargetResolver:
         zoom: float,
         base_pdf_page: Any | None,
         comp_pdf_page: Any | None,
+        region_pairs: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         ref_page = comp_pdf_page or base_pdf_page
         slide_cands = self._pptx_items_by_slide.get(page_index, [])
@@ -1120,9 +1304,14 @@ class VisualTargetResolver:
         h = max(1, img_h)
 
         for r_idx, box in enumerate(boxes):
-            pdf_rect = self._box_to_pdf_rect(box, zoom, ref_page, margin=3.0)
-            b_txt = _extract_pdf_clip_text(base_pdf_page, pdf_rect)
-            c_txt = _extract_pdf_clip_text(comp_pdf_page, pdf_rect)
+            rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
+            b_box = rp["base_box"] if rp is not None else box
+            c_box = rp["comp_box"] if rp is not None else box
+            margin = 0.5 if rp is not None else 3.0
+            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
+            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
+            c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
             norm_box = (box[0] / w, box[1] / h, box[2] / w, box[3] / h)
 
             scored: list[tuple[float, dict[str, Any]]] = []
@@ -1172,6 +1361,8 @@ class VisualTargetResolver:
                     label=label,
                     kind=kind,
                     revert_target=combined,
+                    base_box=b_box,
+                    comp_box=c_box,
                 )
             )
 

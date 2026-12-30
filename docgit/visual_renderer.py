@@ -33,7 +33,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+from docgit.visual_layout_diff import (
+    build_layout_aware_inline_overlay,
+    compute_layout_aware_changes,
+    extract_page_layout,
+)
 
 
 RENDER_CACHE_ROOT = Path(tempfile.gettempdir()) / "docgit-render-cache"
@@ -211,7 +217,7 @@ def _build_ms_office_batch_script(manifest_path: Path, kind: str) -> str:
     if kind == "word":
         return f"""
 $ErrorActionPreference = 'Stop'
-$jobs = @(Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json)
+$jobs = @((Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json).jobs)
 $word = $null
 try {{
     $word = New-Object -ComObject Word.Application
@@ -222,22 +228,35 @@ try {{
     foreach ($job in $jobs) {{
         $doc = $null
         try {{
-            $doc = $word.Documents.Open($job.in, $false, $true)
-            $doc.ExportAsFixedFormat($job.out, 17)
+            [object]$fn = [string]$job.in
+            [object]$confirm = $false
+            [object]$ro = $true
+            try {{
+                $doc = $word.Documents.Open([ref]$fn, [ref]$confirm, [ref]$ro)
+            }} catch {{
+                $doc = $word.Documents.Open([string]$job.in, $false, $true)
+            }}
+            $doc.ExportAsFixedFormat([string]$job.out, 17)
         }} catch {{
             [Console]::Error.WriteLine($_.Exception.Message)
         }} finally {{
-            if ($doc -ne $null) {{ $doc.Close($false) | Out-Null }}
+            if ($doc -ne $null) {{
+                [object]$saveChanges = 0
+                try {{ $doc.Close([ref]$saveChanges) | Out-Null }} catch {{ try {{ $doc.Close($false) | Out-Null }} catch {{}} }}
+            }}
         }}
     }}
 }} finally {{
-    if ($word -ne $null) {{ $word.Quit() | Out-Null }}
+    if ($word -ne $null) {{
+        [object]$saveChanges = 0
+        try {{ $word.Quit([ref]$saveChanges) | Out-Null }} catch {{ try {{ $word.Quit() | Out-Null }} catch {{}} }}
+    }}
 }}
 """
     if kind == "excel":
         return f"""
 $ErrorActionPreference = 'Stop'
-$jobs = @(Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json)
+$jobs = @((Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json).jobs)
 $excel = $null
 try {{
     $excel = New-Object -ComObject Excel.Application
@@ -250,7 +269,7 @@ try {{
     foreach ($job in $jobs) {{
         $wb = $null
         try {{
-            $wb = $excel.Workbooks.Open($job.in, 0, $true)
+            $wb = $excel.Workbooks.Open([string]$job.in, 0, $true)
             foreach ($ws in $wb.Worksheets) {{
                 $ws.PageSetup.Zoom = $false
                 $ws.PageSetup.FitToPagesWide = 1
@@ -259,7 +278,7 @@ try {{
                     $ws.PageSetup.Orientation = 2
                 }}
             }}
-            $wb.ExportAsFixedFormat(0, $job.out)
+            $wb.ExportAsFixedFormat(0, [string]$job.out)
         }} catch {{
             [Console]::Error.WriteLine($_.Exception.Message)
         }} finally {{
@@ -273,7 +292,7 @@ try {{
     if kind == "powerpoint":
         return f"""
 $ErrorActionPreference = 'Stop'
-$jobs = @(Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json)
+$jobs = @((Get-Content -Raw -Encoding UTF8 '{manifest_str}' | ConvertFrom-Json).jobs)
 $ppt = $null
 try {{
     $ppt = New-Object -ComObject PowerPoint.Application
@@ -281,8 +300,8 @@ try {{
     foreach ($job in $jobs) {{
         $pres = $null
         try {{
-            $pres = $ppt.Presentations.Open($job.in, -1, 0, 0)
-            $pres.SaveAs($job.out, 32)
+            $pres = $ppt.Presentations.Open([string]$job.in, -1, 0, 0)
+            $pres.SaveAs([string]$job.out, 32)
         }} catch {{
             [Console]::Error.WriteLine($_.Exception.Message)
         }} finally {{
@@ -309,10 +328,12 @@ def _convert_batch_via_ms_office(
 
     manifest_dir = jobs[0][1].parent
     manifest_path = manifest_dir / f"mso_batch_{kind}_{time.time_ns()}.json"
-    manifest_payload = [
-        {"in": str(inp.resolve()), "out": str(out.resolve())}
-        for inp, out in jobs
-    ]
+    manifest_payload = {
+        "jobs": [
+            {"in": str(inp.resolve()), "out": str(out.resolve())}
+            for inp, out in jobs
+        ]
+    }
     manifest_path.write_text(json.dumps(manifest_payload), encoding="utf-8")
     script = _build_ms_office_batch_script(manifest_path, kind)
     lock = _OFFICE_COM_LOCKS.get(kind) or threading.Lock()
@@ -681,12 +702,44 @@ def _detect_changed_regions(
     base_img: Image.Image,
     comp_img: Image.Image,
     cell_size: int = 20,
-    pixel_threshold: int = 20,
+    pixel_threshold: int = 22,
 ) -> tuple[list[tuple[int, int, int, int]], float]:
-    """Detect bounding boxes of visually changed areas between two same-sized RGB pages."""
-    diff = ImageChops.difference(base_img, comp_img).convert("L")
-    # Binary mask of pixels differing by more than threshold
-    mask = diff.point(lambda p: 255 if p > pixel_threshold else 0)
+    """Detect bounding boxes of visually changed areas between two same-sized RGB pages.
+
+    Uses a 3x3 morphological envelope so subpixel (<1px) font-hinting or justified-text
+    kerning jitter between Word/Office PDF exports does not cause false-positive highlights,
+    while preserving single-character edits and subtle solid shading/fill changes.
+    """
+    quick_diff = ImageChops.difference(base_img, comp_img)
+    qr, qg, qb = quick_diff.split()
+    quick_max = ImageChops.lighter(ImageChops.lighter(qr, qg), qb)
+    if quick_max.point(lambda p: 255 if p > pixel_threshold else 0).getbbox() is None:
+        return [], 0.0
+
+    # Symmetric 3x3 envelope distance: immune to subpixel (<1px) glyph anti-aliasing shifts
+    comp_min = comp_img.filter(ImageFilter.MinFilter(3))
+    comp_max = comp_img.filter(ImageFilter.MaxFilter(3))
+    d_base = ImageChops.lighter(
+        ImageChops.subtract(comp_min, base_img),
+        ImageChops.subtract(base_img, comp_max),
+    )
+    base_min = base_img.filter(ImageFilter.MinFilter(3))
+    base_max = base_img.filter(ImageFilter.MaxFilter(3))
+    d_comp = ImageChops.lighter(
+        ImageChops.subtract(base_min, comp_img),
+        ImageChops.subtract(comp_img, base_max),
+    )
+    env_rgb = ImageChops.lighter(d_base, d_comp)
+    er, eg, eb = env_rgb.split()
+    env_max = ImageChops.lighter(ImageChops.lighter(er, eg), eb)
+
+    # Keep high-contrast strokes (>75, e.g. any real character/line change) OR solid low-contrast
+    # areas (>pixel_threshold surviving 3x3 erosion, e.g. subtle pastel cell/highlight shading)
+    mask_high = env_max.point(lambda p: 255 if p > 75 else 0)
+    mask_low = env_max.point(lambda p: 255 if p > pixel_threshold else 0)
+    mask_solid = mask_low.filter(ImageFilter.MinFilter(3))
+    mask = ImageChops.lighter(mask_high, mask_solid)
+
     w, h = mask.size
     hist = mask.histogram()
     changed_pixels = hist[255] if len(hist) > 255 else 0
@@ -801,6 +854,9 @@ def _process_and_save_page(
     compare_exists: bool,
     diff_dir: Path,
     base_url: str,
+    b_layout: dict[str, Any] | None = None,
+    c_layout: dict[str, Any] | None = None,
+    zoom: float = 120 / 72.0,
 ) -> dict[str, Any]:
     """Thread-safe worker: diff two rendered page images, draw overlays, and save fast PNGs."""
     w = max(b_img.width if b_img else 0, c_img.width if c_img else 0, 1)
@@ -813,16 +869,34 @@ def _process_and_save_page(
         c_img.close()
 
     try:
+        region_pairs: list[dict[str, Any]] | None = None
+        base_boxes: list[tuple[int, int, int, int]]
+        comp_boxes: list[tuple[int, int, int, int]]
+
         if not base_exists:
             status = "added"
             boxes = [(8, 8, w - 9, h - 9)]
+            base_boxes = []
+            comp_boxes = boxes
             changed_pct = 100.0
         elif not compare_exists:
             status = "deleted"
             boxes = [(8, 8, w - 9, h - 9)]
+            base_boxes = boxes
+            comp_boxes = []
             changed_pct = 100.0
         else:
             boxes, changed_pct = _detect_changed_regions(b_norm, c_norm)
+            base_boxes = boxes
+            comp_boxes = boxes
+            if boxes and b_layout is not None and c_layout is not None:
+                layout_diff = compute_layout_aware_changes(b_layout, c_layout, w, h, zoom)
+                if layout_diff is not None:
+                    region_pairs = layout_diff["region_pairs"]
+                    base_boxes = layout_diff["base_boxes"]
+                    comp_boxes = layout_diff["comp_boxes"]
+                    boxes = [rp["comp_box"] or rp["base_box"] for rp in region_pairs]
+                    changed_pct = layout_diff["changed_pct"]
             status = "modified" if boxes else "equal"
 
         b_clean_name = f"p{page_num}_base.png"
@@ -845,11 +919,24 @@ def _process_and_save_page(
         else:
             _save_png_fast(b_norm, diff_dir / b_clean_name)
             _save_png_fast(c_norm, diff_dir / c_clean_name)
-            b_annot = _draw_highlight_boxes(b_norm, boxes, (244, 63, 94, 48), (225, 29, 72, 210))
-            c_annot = _draw_highlight_boxes(c_norm, boxes, (16, 185, 129, 48), (5, 150, 105, 210))
-            overlay_img = _build_inline_redline_overlay(b_norm, c_norm)
-            overlay_img_boxed = _draw_highlight_boxes(overlay_img, boxes, (0, 0, 0, 0), (245, 158, 11, 140))
-            overlay_img.close()
+            b_annot = (
+                _draw_highlight_boxes(b_norm, base_boxes, (244, 63, 94, 48), (225, 29, 72, 210))
+                if base_boxes
+                else b_norm.copy()
+            )
+            c_annot = (
+                _draw_highlight_boxes(c_norm, comp_boxes, (16, 185, 129, 48), (5, 150, 105, 210))
+                if comp_boxes
+                else c_norm.copy()
+            )
+            if region_pairs is not None:
+                overlay_img_boxed = build_layout_aware_inline_overlay(
+                    b_norm, c_norm, region_pairs, _build_inline_redline_overlay
+                )
+            else:
+                overlay_img = _build_inline_redline_overlay(b_norm, c_norm)
+                overlay_img_boxed = _draw_highlight_boxes(overlay_img, boxes, (0, 0, 0, 0), (245, 158, 11, 140))
+                overlay_img.close()
             _save_png_fast(b_annot, diff_dir / b_diff_name)
             _save_png_fast(c_annot, diff_dir / c_diff_name)
             _save_png_fast(overlay_img_boxed, diff_dir / overlay_name)
@@ -868,6 +955,7 @@ def _process_and_save_page(
             "page_num": page_num,
             "status": status,
             "boxes": boxes,
+            "region_pairs": region_pairs,
             "changed_pct": changed_pct,
             "width": w,
             "height": h,
@@ -885,11 +973,14 @@ def visual_diff_cache_key(
     compare_bytes: bytes | None,
     filename: str,
     dpi: int = 120,
+    base_filename: str | None = None,
 ) -> str:
     base_sha = hashlib.sha256(base_bytes).hexdigest()[:16] if base_bytes is not None else "empty"
     comp_sha = hashlib.sha256(compare_bytes).hexdigest()[:16] if compare_bytes is not None else "empty"
     ext = Path(filename).suffix.lower()
-    return hashlib.sha256(f"{base_sha}:{comp_sha}:{ext}:{dpi}:v4".encode()).hexdigest()[:24]
+    base_ext = Path(base_filename).suffix.lower() if base_filename else ext
+    ext_key = ext if base_ext == ext else f"{base_ext}>{ext}"
+    return hashlib.sha256(f"{base_sha}:{comp_sha}:{ext_key}:{dpi}:v7".encode()).hexdigest()[:24]
 
 
 def is_visual_diff_cached(
@@ -927,6 +1018,7 @@ def compute_visual_diff(
     compare_label: str = "Compare",
     dpi: int = 120,
     is_background: bool = False,
+    base_filename: str | None = None,
 ) -> dict[str, Any]:
     """Render both versions as full-fidelity visual pages and compute visual diffs."""
     engines = detect_visual_engines()
@@ -938,7 +1030,9 @@ def compute_visual_diff(
             "pages": [],
         }
 
-    cache_key = visual_diff_cache_key(base_bytes, compare_bytes, filename, dpi=dpi)
+    cache_key = visual_diff_cache_key(
+        base_bytes, compare_bytes, filename, dpi=dpi, base_filename=base_filename
+    )
     diff_dir = RENDER_CACHE_ROOT / "diffs" / cache_key
     manifest_path = diff_dir / "manifest.json"
 
@@ -995,6 +1089,7 @@ def compute_visual_diff(
             compare_label=compare_label,
             dpi=dpi,
             is_background=is_background,
+            base_filename=base_filename,
         )
 
     try:
@@ -1007,7 +1102,7 @@ def compute_visual_diff(
         comp_idx: int | None = None
         if base_bytes is not None:
             base_idx = len(batch_items)
-            batch_items.append((base_bytes, filename))
+            batch_items.append((base_bytes, base_filename or filename))
         if compare_bytes is not None:
             comp_idx = len(batch_items)
             batch_items.append((compare_bytes, filename))
@@ -1055,6 +1150,18 @@ def compute_visual_diff(
             workers = min(_MAX_PAGE_WORKERS, max(1, total_pages))
             batch_size = max(1, workers * 2)
 
+            def _maybe_extract_layouts(
+                bp: Any | None,
+                cp: Any | None,
+                bi: Image.Image | None,
+                ci: Image.Image | None,
+            ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                if bp is None or cp is None or bi is None or ci is None:
+                    return None, None
+                if bi.size == ci.size and ImageChops.difference(bi, ci).getbbox() is None:
+                    return None, None
+                return extract_page_layout(bp), extract_page_layout(cp)
+
             if workers == 1:
                 for idx in range(total_pages):
                     page_num = idx + 1
@@ -1062,6 +1169,7 @@ def compute_visual_diff(
                     c_pdf_page = comp_pdf_doc[idx] if (comp_pdf_doc is not None and idx < comp_page_count) else None
                     b_img = _render_single_pdf_page(b_pdf_page, matrix) if b_pdf_page is not None else None
                     c_img = _render_single_pdf_page(c_pdf_page, matrix) if c_pdf_page is not None else None
+                    b_layout, c_layout = _maybe_extract_layouts(b_pdf_page, c_pdf_page, b_img, c_img)
 
                     page_res = _process_and_save_page(
                         page_num=page_num,
@@ -1071,6 +1179,9 @@ def compute_visual_diff(
                         compare_exists=c_pdf_page is not None,
                         diff_dir=diff_dir,
                         base_url=base_url,
+                        b_layout=b_layout,
+                        c_layout=c_layout,
+                        zoom=zoom,
                     )
                     if page_res["status"] != "equal":
                         changed_pages += 1
@@ -1083,6 +1194,7 @@ def compute_visual_diff(
                         dpi=dpi,
                         base_pdf_page=b_pdf_page,
                         comp_pdf_page=c_pdf_page,
+                        region_pairs=page_res["region_pairs"],
                     )
                     pages_meta.append(
                         {
@@ -1114,6 +1226,7 @@ def compute_visual_diff(
                             c_pdf_page = comp_pdf_doc[idx] if (comp_pdf_doc is not None and idx < comp_page_count) else None
                             b_img = _render_single_pdf_page(b_pdf_page, matrix) if b_pdf_page is not None else None
                             c_img = _render_single_pdf_page(c_pdf_page, matrix) if c_pdf_page is not None else None
+                            b_layout, c_layout = _maybe_extract_layouts(b_pdf_page, c_pdf_page, b_img, c_img)
                             fut = page_pool.submit(
                                 _process_and_save_page,
                                 page_num,
@@ -1123,6 +1236,9 @@ def compute_visual_diff(
                                 c_pdf_page is not None,
                                 diff_dir,
                                 base_url,
+                                b_layout,
+                                c_layout,
+                                zoom,
                             )
                             futures.append((idx, b_pdf_page, c_pdf_page, fut))
 
@@ -1140,6 +1256,7 @@ def compute_visual_diff(
                                 dpi=dpi,
                                 base_pdf_page=b_pdf_page,
                                 comp_pdf_page=c_pdf_page,
+                                region_pairs=page_res["region_pairs"],
                             )
                             pages_meta.append(
                                 {

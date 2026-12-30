@@ -496,6 +496,17 @@ def main(argv: list[str] | None = None) -> int:
     repo_path = _resolve_initial_repo(args.repo or args.folder)
     port = _find_free_port(args.port)
     url = f"http://127.0.0.1:{port}"
+    ui_url = url
+    try:
+        import hashlib
+        from docgit.server import STATIC_DIR
+
+        idx_file = STATIC_DIR / "index.html"
+        if idx_file.is_file():
+            ver_tag = hashlib.sha256(idx_file.read_bytes()).hexdigest()[:10]
+            ui_url = f"{url}/?v={ver_tag}"
+    except Exception:
+        pass
 
     # Lazy-import web stack only when actually launching the app (keeps --textconv instant)
     import uvicorn
@@ -533,8 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         http="h11",
         ws="none",
         lifespan="off",
-        limit_concurrency=32,
-        timeout_keep_alive=15,
+        limit_concurrency=128,
+        timeout_keep_alive=65,
     )
     server = uvicorn.Server(config)
     # Disable signal handlers when running inside a background thread
@@ -565,11 +576,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         # Primary: True native Win32 desktop window via OS Edge WebView2 (zero browser chrome/menus)
-        if _run_native_webview_window(url):
+        if _run_native_webview_window(ui_url):
             return 0
 
         # Fallback: OS Edge/Chrome chromeless app window
-        browser_proc = _launch_app_window(url)
+        browser_proc = _launch_app_window(ui_url)
         if browser_proc is not None:
             launch_ts = time.monotonic()
             # Wait for the app window process to exit cleanly

@@ -6,7 +6,7 @@
   #define AppName "DocGit"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef AppPublisher
   #define AppPublisher "DocGit"
@@ -77,6 +77,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "contextmenu"; Description: "Add ""Open with DocGit"" to Windows Explorer folder menu"; GroupDescription: "Windows Integration:"
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal\docgit\static\assets"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

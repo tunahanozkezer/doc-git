@@ -1105,6 +1105,196 @@ def test_docx_word_level_stage_does_not_stage_other_edits_in_same_paragraph(tmp_
     assert ch_after_stg_all["unstaged"] is False
 
 
+def test_visual_layout_shift_aware_table_diff():
+    """Expanding a table row vertically must NOT flag all shifted unchanged rows below it."""
+    import pymupdf
+
+    from docgit.visual_renderer import compute_visual_diff
+
+    def _build_table_pdf(
+        row_heights: list[float],
+        rows_text: list[list[str]],
+        cell_fills: dict[tuple[int, int], tuple[float, float, float]] | None = None,
+    ) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page(width=620, height=700)
+        col_xs = [40.0, 120.0, 260.0, 360.0, 580.0]
+        y = 50.0
+        for r_idx, (rh, cells) in enumerate(zip(row_heights, rows_text)):
+            y_next = y + rh
+            for c_idx, txt in enumerate(cells):
+                rect = pymupdf.Rect(col_xs[c_idx], y, col_xs[c_idx + 1], y_next)
+                fill = (cell_fills or {}).get((r_idx, c_idx))
+                page.draw_rect(rect, color=(0, 0, 0), fill=fill, width=0.8)
+                if txt:
+                    page.insert_textbox(
+                        pymupdf.Rect(rect.x0 + 4, rect.y0 + 3, rect.x1 - 4, rect.y1 - 2),
+                        txt,
+                        fontsize=9,
+                    )
+            y = y_next
+        out = doc.tobytes()
+        doc.close()
+        return out
+
+    base_rows = [
+        ["ID", "Item", "Status", "Notes"],
+        ["PLD-001", "Alpha", "DONE", "Initial"],
+        ["PLD-002", "Beta", "DOING", ""],
+        ["PLD-003", "Gamma", "DONE", "Unchanged note"],
+        ["PLD-004", "Delta", "TO DO", "Unchanged note 4"],
+        ["PLD-005", "Epsilon", "DONE", "Unchanged note 5"],
+        ["PLD-006", "Zeta", "DOING", "Old note 6"],
+        ["PLD-007", "Eta", "TO DO", "Unchanged note 7"],
+    ]
+    comp_rows = [list(r) for r in base_rows]
+    # Expand Row 2 (PLD-002) with multi-line Notes, shifting Rows 3..7 down by +50pt,
+    # and edit ONLY Row 6 (PLD-006) Notes!
+    comp_rows[2][3] = "Line 1 added update\nLine 2 extra details\nLine 3 more details"
+    comp_rows[6][3] = "Updated note 6"
+
+    base_heights = [24.0] * len(base_rows)
+    comp_heights = [24.0, 24.0, 74.0, 24.0, 24.0, 24.0, 24.0, 24.0]
+
+    base_fills = {(1, 2): (0.7, 0.9, 0.7), (2, 2): (1.0, 0.9, 0.6)}
+    comp_fills = {(1, 2): (0.7, 0.9, 0.7), (2, 2): (1.0, 0.9, 0.6)}
+
+    p_base = _build_table_pdf(base_heights, base_rows, base_fills)
+    p_comp = _build_table_pdf(comp_heights, comp_rows, comp_fills)
+
+    vis = compute_visual_diff(p_base, p_comp, "Action_List.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis["available"] is True
+    assert vis["changed_pages"] == 1
+    page = vis["pages"][0]
+    assert page["status"] == "modified"
+    # Exactly 2 changed cells (Row 2 Notes + Row 6 Notes), NOT the entire shifted table!
+    assert page["region_count"] == 2
+    assert page["changed_percent"] < 10.0
+
+    r_top, r_bot = page["regions"][0], page["regions"][1]
+    assert r_top["side"] == "both"
+    assert r_bot["side"] == "both"
+    # Row 6 Notes shifted downward by +50pt on Compare relative to Base!
+    assert r_bot["y_pct"] > r_bot["base_y_pct"] + 5.0
+    # Neither region should span the full table width (only the Notes column!)
+    assert r_top["w_pct"] < 40.0
+    assert r_bot["w_pct"] < 40.0
+
+    # Also verify fill-color-only change on a shifted cell is still detected!
+    comp_fills_color = {(1, 2): (0.7, 0.9, 0.7), (2, 2): (1.0, 0.9, 0.6), (4, 2): (0.9, 0.6, 0.6)}
+    p_comp_color = _build_table_pdf(comp_heights, comp_rows, comp_fills_color)
+    vis_color = compute_visual_diff(p_base, p_comp_color, "Action_List.pdf", "HEAD", "WORKING", dpi=96)
+    assert vis_color["pages"][0]["region_count"] == 3
+
+
+def test_standalone_quick_compare_without_git(tmp_path: Path):
+    """Quick Compare compares two uploaded documents completely outside Git version control."""
+    # 1. Works even in an empty folder with NO .git repository!
+    empty_dir = tmp_path / "not-a-git-repo"
+    empty_dir.mkdir()
+    app = create_app(repo_path=empty_dir, registry_file=tmp_path / "projects.json")
+    client = TestClient(app)
+
+    # Compare Excel v1 vs v2
+    r = client.post(
+        "/api/compare/session",
+        files={
+            "base_file": ("Budget_v1.xlsx", _make_xlsx_v1(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            "compare_file": ("Budget_v2.xlsx", _make_xlsx_v2(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        },
+    )
+    assert r.status_code == 200
+    data = r.json()
+    sid = data["session_id"]
+    assert data["base_name"] == "Budget_v1.xlsx"
+    assert data["compare_name"] == "Budget_v2.xlsx"
+    assert data["diff"]["is_identical"] is False
+    assert data["diff"]["can_partial_revert"] is False
+    assert data["diff"]["sheet_diffs"] is not None
+
+    # Swapped diff works without re-uploading
+    r_swap = client.get(f"/api/compare/diff/{sid}", params={"swapped": "true"})
+    assert r_swap.status_code == 200
+    assert r_swap.json()["base_label"] == "Budget_v2.xlsx"
+    assert r_swap.json()["compare_label"] == "Budget_v1.xlsx"
+
+    # Delete session cleans up memory
+    r_del = client.delete(f"/api/compare/session/{sid}")
+    assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+    assert client.get(f"/api/compare/diff/{sid}").status_code == 404
+
+    # Compare Word v1 vs v2 (rich HTML diff)
+    r_docx = client.post(
+        "/api/compare/session",
+        files={
+            "base_file": ("Plan_v1.docx", _make_docx_v1(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            "compare_file": ("Plan_v2.docx", _make_docx_v2(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        },
+    )
+    assert r_docx.status_code == 200
+    docx_sid = r_docx.json()["session_id"]
+    r_rich = client.get(f"/api/compare/rich-diff/{docx_sid}")
+    assert r_rich.status_code == 200
+    assert r_rich.json()["available"] is True
+
+    # Compare PDF v1 vs v2 (visual diff, strictly read-only)
+    r_pdf = client.post(
+        "/api/compare/session",
+        files={
+            "base_file": ("SLA_v1.pdf", _make_pdf_v1(), "application/pdf"),
+            "compare_file": ("SLA_v2.pdf", _make_pdf_v2(), "application/pdf"),
+        },
+    )
+    assert r_pdf.status_code == 200
+    pdf_sid = r_pdf.json()["session_id"]
+    r_vis = client.get(f"/api/compare/visual/{pdf_sid}", params={"dpi": 96})
+    assert r_vis.status_code == 200
+    vis = r_vis.json()
+    assert vis["available"] is True
+    assert vis["can_visual_discard"] is False
+    assert vis["changed_pages"] == 2
+
+    # CRITICAL: Zero files were written into the workspace folder!
+    assert list(empty_dir.iterdir()) == []
+
+
+def test_visual_diff_ignores_subpixel_kerning_jitter_but_keeps_pastel_fill():
+    """Subpixel (<0.2px) justified-text kerning jitter must not create false diff boxes."""
+    import pymupdf
+
+    from docgit.visual_renderer import compute_visual_diff
+
+    def _make_pdf_with_x_offset(x_offset: float, bg_fill: tuple[float, float, float] | None = None) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        if bg_fill is not None:
+            page.draw_rect(pymupdf.Rect(70, 200, 220, 230), fill=bg_fill, color=None)
+        page.insert_text(
+            pymupdf.Point(72.0 + x_offset, 120.0),
+            "Esenyurt, Istanbul, registered with the Turkish tax code 1540022148",
+            fontname="tiro",
+            fontsize=11,
+        )
+        out = doc.tobytes()
+        doc.close()
+        return out
+
+    p_base = _make_pdf_with_x_offset(0.0)
+    p_jitter = _make_pdf_with_x_offset(0.11)  # 0.11pt Word justified-text kerning drift
+    vis_jitter = compute_visual_diff(p_base, p_jitter, "Agreement.pdf", "v1", "v2", dpi=120)
+    assert vis_jitter["pages"][0]["status"] == "equal"
+    assert vis_jitter["pages"][0]["region_count"] == 0
+
+    # Subtle pastel fill change (white -> light yellow, diff ~45) MUST still be detected!
+    p_pastel = _make_pdf_with_x_offset(0.0, bg_fill=(1.0, 0.96, 0.80))
+    vis_pastel = compute_visual_diff(p_base, p_pastel, "Agreement.pdf", "v1", "v2", dpi=120)
+    assert vis_pastel["pages"][0]["status"] == "modified"
+    assert vis_pastel["pages"][0]["region_count"] >= 1
+
+
+
+
+
 
 
 

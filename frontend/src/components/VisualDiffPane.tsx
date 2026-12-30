@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ArrowUpDown,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -9,6 +10,7 @@ import {
   Layers,
   Link2,
   Loader2,
+  Lock,
   Maximize2,
   Minus,
   Move,
@@ -34,6 +36,7 @@ interface VisualDiffPaneProps {
   revertingKey?: string | null
   onRevert?: (key: string, target: RevertTarget) => void
   onStageAction?: (key: string, target: RevertTarget) => void
+  onRetry?: () => void
 }
 
 const ZOOM_PRESETS = [
@@ -45,27 +48,118 @@ const ZOOM_PRESETS = [
 
 const clampZoom = (next: number) => Math.max(50, Math.min(350, Math.round(next)))
 
-/** Attach a non-passive native wheel listener so Ctrl+Scroll zooms ONLY this container, never the browser page. */
-function useNonPassiveCtrlWheel(
+function findOuterScrollContainer(el: HTMLElement): HTMLElement | null {
+  let cur = el.parentElement
+  while (cur) {
+    const style = window.getComputedStyle(cur)
+    const oy = style.overflowY
+    if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight > cur.clientHeight + 1) {
+      return cur
+    }
+    cur = cur.parentElement
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? null
+}
+
+function normalizeWheelPx(rawDelta: number, deltaMode: number, pageHeight: number): number {
+  if (deltaMode === 1) return rawDelta * 32
+  if (deltaMode === 2) return rawDelta * Math.max(240, pageHeight * 0.85)
+  return rawDelta
+}
+
+/**
+ * Smart non-passive wheel listener for page panes:
+ * - Ctrl/Meta + Scroll: zooms ONLY this pane, never the browser page.
+ * - Shift + Scroll (or when `lockDocumentScroll` is ON): scrolls the outer document directly.
+ * - Normal Scroll: scrolls inside the page pane; the instant it reaches the top/bottom edge,
+ *   seamlessly hands off scrolling to the outer document container without getting trapped.
+ */
+function useSmartPaneWheel(
   ref: React.RefObject<HTMLElement | null>,
-  onZoomDelta: (delta: number) => void
+  onZoomDelta: (delta: number) => void,
+  lockDocumentScroll: boolean,
+  rebindKey: string
 ) {
   const cbRef = useRef(onZoomDelta)
   cbRef.current = onZoomDelta
+  const lockRef = useRef(lockDocumentScroll)
+  lockRef.current = lockDocumentScroll
 
   useEffect(() => {
     const el = ref.current
     if (!el) return
     const handler = (e: WheelEvent) => {
+      // 1. Ctrl/Meta + Scroll -> Zoom pane
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault()
         e.stopPropagation()
         cbRef.current(e.deltaY < 0 ? 20 : -20)
+        return
+      }
+
+      const outer = findOuterScrollContainer(el)
+      if (!outer) return
+
+      // 2. Shift + Scroll OR Document Scroll Lock -> Always scroll outer document
+      // Note: On Windows/Chromium, Shift + vertical mouse wheel often arrives in deltaX with deltaY === 0.
+      if (e.shiftKey || lockRef.current) {
+        const raw = e.shiftKey
+          ? e.deltaY !== 0
+            ? e.deltaY
+            : e.deltaX
+          : Math.abs(e.deltaY) >= Math.abs(e.deltaX)
+            ? e.deltaY
+            : 0
+        if (raw !== 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          outer.scrollTop += normalizeWheelPx(raw, e.deltaMode, outer.clientHeight)
+        }
+        return
+      }
+
+      // 3. Normal vertical scroll -> Chain seamlessly to outer document at top/bottom boundary
+      if (e.deltaY !== 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        const dy = normalizeWheelPx(e.deltaY, e.deltaMode, el.clientHeight)
+        const maxInner = Math.max(0, el.scrollHeight - el.clientHeight)
+
+        if (maxInner <= 1) {
+          e.preventDefault()
+          e.stopPropagation()
+          outer.scrollTop += dy
+          return
+        }
+
+        if (dy > 0) {
+          const remaining = maxInner - el.scrollTop
+          if (remaining <= 1.5) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += dy
+          } else if (dy > remaining) {
+            e.preventDefault()
+            e.stopPropagation()
+            el.scrollTop = maxInner
+            outer.scrollTop += dy - remaining
+          }
+        } else {
+          const remaining = el.scrollTop
+          if (remaining <= 1.5) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += dy
+          } else if (-dy > remaining) {
+            e.preventDefault()
+            e.stopPropagation()
+            el.scrollTop = 0
+            outer.scrollTop += dy + remaining
+          }
+        }
       }
     }
     el.addEventListener('wheel', handler, { passive: false })
     return () => el.removeEventListener('wheel', handler)
-  }, [ref])
+  }, [ref, rebindKey])
 }
 
 export function VisualDiffPane({
@@ -81,11 +175,13 @@ export function VisualDiffPane({
   revertingKey = null,
   onRevert,
   onStageAction,
+  onRetry,
 }: VisualDiffPaneProps) {
   const [showHighlights, setShowHighlights] = useState(true)
   const [showDiscardOverlays, setShowDiscardOverlays] = useState(true)
   const [useSlider, setUseSlider] = useState(false)
   const [syncZoom, setSyncZoom] = useState(true)
+  const [lockDocumentScroll, setLockDocumentScroll] = useState(false)
   const [baseZoom, setBaseZoom] = useState(100)
   const [compareZoom, setCompareZoom] = useState(100)
   const [activeSide, setActiveSide] = useState<'base' | 'compare'>('compare')
@@ -138,9 +234,21 @@ export function VisualDiffPane({
 
   if (error) {
     return (
-      <div className="m-6 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-sm">
-        <p className="font-semibold">Visual rendering error</p>
-        <p className="text-xs mt-1">{error}</p>
+      <div className="m-6 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-sm flex items-center justify-between gap-4">
+        <div>
+          <p className="font-semibold">Visual rendering error</p>
+          <p className="text-xs mt-1">{error}</p>
+        </div>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-800 border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/60 shrink-0 transition"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Retry
+          </button>
+        )}
       </div>
     )
   }
@@ -278,6 +386,25 @@ export function VisualDiffPane({
             </>
           )}
 
+          {/* Document Scroll Lock Toggle (also available anytime via Shift + Scroll) */}
+          <button
+            type="button"
+            onClick={() => setLockDocumentScroll((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+              lockDocumentScroll
+                ? 'bg-violet-50 dark:bg-violet-950/70 border-violet-300 dark:border-violet-700 text-violet-700 dark:text-violet-300'
+                : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+            }`}
+            title={
+              lockDocumentScroll
+                ? 'Document Scroll LOCKED: wheel always scrolls the whole document across pages. Click to return to Auto.'
+                : 'Auto Scroll: scrolls inside a page and smoothly hands off to the whole document at the top/bottom. Hold Shift + Scroll (or click here) to scroll the whole document directly.'
+            }
+          >
+            {lockDocumentScroll ? <Lock className="w-3.5 h-3.5" /> : <ArrowUpDown className="w-3.5 h-3.5" />}
+            {lockDocumentScroll ? 'Scroll: All Pages' : 'Scroll: Auto'}
+          </button>
+
           {viewMode === 'inline' && (
             <button
               onClick={() => setUseSlider((v) => !v)}
@@ -364,6 +491,7 @@ export function VisualDiffPane({
               showDiscardOverlays={showDiscardOverlays}
               useSlider={useSlider}
               syncZoom={syncZoom}
+              lockDocumentScroll={lockDocumentScroll}
               baseZoom={baseZoom}
               compareZoom={compareZoom}
               activeSide={activeSide}
@@ -392,6 +520,7 @@ function VisualPageCard({
   showDiscardOverlays,
   useSlider,
   syncZoom,
+  lockDocumentScroll,
   baseZoom,
   compareZoom,
   activeSide,
@@ -412,6 +541,7 @@ function VisualPageCard({
   showDiscardOverlays: boolean
   useSlider: boolean
   syncZoom: boolean
+  lockDocumentScroll: boolean
   baseZoom: number
   compareZoom: number
   activeSide: 'base' | 'compare'
@@ -452,17 +582,30 @@ function VisualPageCard({
     page.status === 'modified' &&
     discardableRegions.length > 0
 
-  // Non-passive native Ctrl+Scroll listeners directly on each file pane!
-  useNonPassiveCtrlWheel(leftPaneRef, (delta) => {
-    onSelectSide('base')
-    onZoomDelta('base', delta)
-  })
-  useNonPassiveCtrlWheel(rightPaneRef, (delta) => {
-    onSelectSide('compare')
-    onZoomDelta('compare', delta)
-  })
-  useNonPassiveCtrlWheel(singlePaneRef, (delta) => onZoomDelta('both', delta))
-  useNonPassiveCtrlWheel(sliderPaneRef, (delta) => onZoomDelta('both', delta))
+  const wheelRebindKey = `${viewMode}-${useSlider ? 'slider' : 'std'}`
+
+  // Smart native wheel listeners: Ctrl+Scroll zooms, Shift+Scroll (or lock) scrolls whole doc,
+  // and normal scroll seamlessly hands off to the outer document at page top/bottom edges.
+  useSmartPaneWheel(
+    leftPaneRef,
+    (delta) => {
+      onSelectSide('base')
+      onZoomDelta('base', delta)
+    },
+    lockDocumentScroll,
+    wheelRebindKey
+  )
+  useSmartPaneWheel(
+    rightPaneRef,
+    (delta) => {
+      onSelectSide('compare')
+      onZoomDelta('compare', delta)
+    },
+    lockDocumentScroll,
+    wheelRebindKey
+  )
+  useSmartPaneWheel(singlePaneRef, (delta) => onZoomDelta('both', delta), lockDocumentScroll, wheelRebindKey)
+  useSmartPaneWheel(sliderPaneRef, (delta) => onZoomDelta('both', delta), lockDocumentScroll, wheelRebindKey)
 
   // Synchronized scroll between left & right panes when Sync Zoom is enabled
   const syncScroll = (source: 'left' | 'right') => {
@@ -535,10 +678,13 @@ function VisualPageCard({
       ? { width: '100%', height: 'auto', maxWidth: '100%' }
       : { width: `${z}%`, height: 'auto', maxWidth: 'none' }
 
-  const renderRegionOverlays = (interactive: boolean) => {
+  const renderRegionOverlays = (pane: 'base' | 'compare' | 'inline') => {
     if (page.status !== 'modified' || regions.length === 0) return null
-    if (!interactive && !hoveredRegionId) return null
-    if (interactive && !showInteractiveBoxes) return null
+    const isBasePane = pane === 'base'
+    const hasBaseOnlyInteractive =
+      isBasePane && showInteractiveBoxes && regions.some((r) => r.side === 'base' && Boolean(r.revert_target))
+    if (isBasePane && !hoveredRegionId && !hasBaseOnlyInteractive) return null
+    if (!isBasePane && !showInteractiveBoxes) return null
 
     return (
       <div className="absolute inset-0 pointer-events-none">
@@ -550,22 +696,81 @@ function VisualPageCard({
           const isStaging = revertingKey === regStageKey
           const hasTarget = Boolean(region.revert_target)
 
-          if (!interactive) {
+          if (isBasePane) {
+            if (region.side === 'compare') return null
+            const bx = region.base_x_pct ?? region.x_pct
+            const by = region.base_y_pct ?? region.y_pct
+            const bw = region.base_w_pct ?? region.w_pct
+            const bh = region.base_h_pct ?? region.h_pct
+
+            // Interactive action buttons on Base for base-only (deleted) regions
+            if (region.side === 'base' && showInteractiveBoxes && hasTarget) {
+              const placeBelow = by < 6
+              const alignLeft = bx + bw < 18
+              return (
+                <div
+                  key={region.id}
+                  style={{ left: `${bx}%`, top: `${by}%`, width: `${bw}%`, height: `${bh}%` }}
+                  onMouseEnter={() => setHoveredRegionId(region.id)}
+                  onMouseLeave={() => setHoveredRegionId((prev) => (prev === region.id ? null : prev))}
+                  className={`absolute rounded pointer-events-auto transition-all ${
+                    isHovered || isReverting || isStaging
+                      ? 'ring-2 ring-rose-500 bg-rose-500/15 z-20'
+                      : 'hover:ring-2 hover:ring-rose-400/80 z-10'
+                  }`}
+                  title={`Visual change #${region.index + 1}: ${region.label}`}
+                >
+                  <div
+                    className={`absolute ${placeBelow ? 'top-full mt-1' : '-top-6'} ${
+                      alignLeft ? 'left-0' : 'right-0'
+                    } inline-flex items-center gap-1`}
+                  >
+                    {stageActionMode && onStageAction && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (region.revert_target) onStageAction(regStageKey, region.revert_target)
+                        }}
+                        disabled={revertingKey !== null}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap border shadow-sm transition cursor-pointer disabled:opacity-50 bg-white/95 dark:bg-slate-900/95 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 opacity-90 hover:opacity-100"
+                      >
+                        {isStaging ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : stageActionMode === 'unstage' ? <Minus className="w-2.5 h-2.5" /> : <Plus className="w-2.5 h-2.5" />}
+                        {stageActionMode === 'unstage' ? 'Unstage' : 'Stage'}
+                      </button>
+                    )}
+                    {canRevert && onRevert && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (region.revert_target) onRevert(regKey, region.revert_target)
+                        }}
+                        disabled={revertingKey !== null}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap border shadow-sm transition cursor-pointer disabled:opacity-50 bg-white/95 dark:bg-slate-900/95 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700 opacity-90 hover:opacity-100"
+                      >
+                        {isReverting ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <RotateCcw className="w-2.5 h-2.5" />}
+                        Restore
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            }
+
             if (!isHovered) return null
             return (
               <div
                 key={region.id}
-                style={{
-                  left: `${region.x_pct}%`,
-                  top: `${region.y_pct}%`,
-                  width: `${region.w_pct}%`,
-                  height: `${region.h_pct}%`,
-                }}
+                style={{ left: `${bx}%`, top: `${by}%`, width: `${bw}%`, height: `${bh}%` }}
                 className="absolute rounded ring-2 ring-rose-500 bg-rose-500/15 transition-all pointer-events-none"
               />
             )
           }
 
+          if (pane === 'compare' && region.side === 'base') return null
           if (!hasTarget) return null
 
           const placeBelow = region.y_pct < 6
@@ -878,7 +1083,7 @@ function VisualPageCard({
                   draggable={false}
                   className="block w-full h-auto select-none"
                 />
-                {renderRegionOverlays(false)}
+                {renderRegionOverlays('base')}
               </div>
             </div>
           </div>
@@ -942,7 +1147,7 @@ function VisualPageCard({
                   draggable={false}
                   className="block w-full h-auto select-none"
                 />
-                {renderRegionOverlays(true)}
+                {renderRegionOverlays('compare')}
               </div>
             </div>
           </div>
@@ -1024,7 +1229,7 @@ function VisualPageCard({
                 draggable={false}
                 className="block w-full h-auto select-none"
               />
-              {renderRegionOverlays(true)}
+              {renderRegionOverlays('inline')}
             </div>
           </div>
         </div>

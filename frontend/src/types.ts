@@ -278,6 +278,12 @@ export interface VisualRegionDiff {
   y_pct: number
   w_pct: number
   h_pct: number
+  side?: 'both' | 'base' | 'compare'
+  base_bbox?: [number, number, number, number]
+  base_x_pct?: number
+  base_y_pct?: number
+  base_w_pct?: number
+  base_h_pct?: number
   label: string
   kind: string
   revert_target?: RevertTarget | null
@@ -390,4 +396,13 @@ export interface ProjectInfo {
   branch: string
   changes_count: number
   active: boolean
+}
+
+export interface CompareSessionResponse {
+  session_id: string
+  base_name: string
+  compare_name: string
+  base_size: number
+  compare_size: number
+  diff: DiffPayload
 }

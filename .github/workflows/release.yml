@@ -187,6 +187,51 @@ jobs:
           mv ../SHA256SUMS.txt SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Extract changelog section for release
+        id: changelog
+        run: |
+          python - <<'PY'
+          import os, re, textwrap
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          changelog = Path("CHANGELOG.md")
+          section = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              m = re.search(pattern, text)
+              if m:
+                  section = m.group(1).strip()
+
+          out_path = Path("release-notes.md")
+          parts = []
+          if section:
+              parts.append(f"## What's Changed in v{version}\n\n{section}\n")
+          installers = textwrap.dedent(f"""\
+              ## DocGit v{version} Installers
+
+              Download the setup package for your operating system below (no Python or Node.js required):
+
+              | Platform | Architecture | Package | How to Install |
+              |---|---|---|---|
+              | **Windows** | x64 | `DocGit-Setup-{version}-windows-x64.exe` | Run the setup wizard (per-user or all-users) |
+              | **Windows (Portable)** | x64 | `DocGit-{version}-windows-x64-portable.zip` | Extract and run `DocGit.exe` |
+              | **macOS** | Apple Silicon (`arm64`) | `DocGit-{version}-macos-arm64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
+              | **macOS** | Intel (`x64`) | `DocGit-{version}-macos-x64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
+              | **Linux (Debian / Ubuntu)** | x64 (`amd64`) | `DocGit-{version}-linux-x64.deb` | `sudo apt install ./DocGit-{version}-linux-x64.deb` |
+              | **Linux (Universal)** | x64 | `DocGit-{version}-linux-x64.tar.gz` | Extract and run `./install.sh` |
+
+              > **Note (macOS unsigned build):** If macOS Gatekeeper warns that the app is from an unidentified developer, right-click **DocGit.app** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/DocGit.app`).
+              >
+              > **Optional:** Install **LibreOffice** (or Microsoft Office on Windows) for pixel-perfect visual page rendering of `.docx`, `.xlsx`, and `.pptx` files. PDF visual diffs, `.docx` formatted HTML diffs, and `.xlsx` spreadsheet grid diffs work out of the box.
+          """)
+          parts.append(installers)
+          out_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+          PY
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -195,20 +240,4 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*
-          body: |
-            ## DocGit ${{ steps.meta.outputs.tag }} Installers
-
-            Download the setup package for your operating system below (no Python or Node.js required):
-
-            | Platform | Architecture | Package | How to Install |
-            |---|---|---|---|
-            | **Windows** | x64 | `DocGit-Setup-${{ steps.meta.outputs.version }}-windows-x64.exe` | Run the setup wizard (per-user or all-users) |
-            | **Windows (Portable)** | x64 | `DocGit-${{ steps.meta.outputs.version }}-windows-x64-portable.zip` | Extract and run `DocGit.exe` |
-            | **macOS** | Apple Silicon (`arm64`) | `DocGit-${{ steps.meta.outputs.version }}-macos-arm64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
-            | **macOS** | Intel (`x64`) | `DocGit-${{ steps.meta.outputs.version }}-macos-x64.dmg` | Open `.dmg` and drag **DocGit** to **Applications** |
-            | **Linux (Debian / Ubuntu)** | x64 (`amd64`) | `DocGit-${{ steps.meta.outputs.version }}-linux-x64.deb` | `sudo apt install ./DocGit-${{ steps.meta.outputs.version }}-linux-x64.deb` |
-            | **Linux (Universal)** | x64 | `DocGit-${{ steps.meta.outputs.version }}-linux-x64.tar.gz` | Extract and run `./install.sh` |
-
-            > **Note (macOS unsigned build):** If macOS Gatekeeper warns that the app is from an unidentified developer, right-click **DocGit.app** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/DocGit.app`).
-            >
-            > **Optional:** Install **LibreOffice** (or Microsoft Office on Windows) for pixel-perfect visual page rendering of `.docx`, `.xlsx`, and `.pptx` files. PDF visual diffs, `.docx` formatted HTML diffs, and `.xlsx` spreadsheet grid diffs work out of the box.
+          body_path: release-notes.md

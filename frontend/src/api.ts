@@ -1,5 +1,6 @@
 import type {
   CommitInfo,
+  CompareSessionResponse,
   DiffPayload,
   DocumentGroup,
   ProjectInfo,
@@ -10,22 +11,41 @@ import type {
 } from './types'
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    cache: 'no-store',
-    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
-    ...options,
-  })
-  if (!res.ok) {
-    let msg = `Request failed (${res.status})`
+  const method = (options?.method ?? 'GET').toUpperCase()
+  const maxAttempts = method === 'GET' ? 3 : 1
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let res: Response
     try {
-      const err = await res.json()
-      if (err?.detail) msg = String(err.detail)
-    } catch {
-      // ignore json parse errors
+      res = await fetch(url, {
+        cache: 'no-store',
+        headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+        ...options,
+      })
+    } catch (err) {
+      lastError = err
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
+        continue
+      }
+      throw err
     }
-    throw new Error(msg)
+
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`
+      try {
+        const err = await res.json()
+        if (err?.detail) msg = String(err.detail)
+      } catch {
+        // ignore json parse errors
+      }
+      throw new Error(msg)
+    }
+    return res.json() as Promise<T>
   }
-  return res.json() as Promise<T>
+
+  throw lastError instanceof Error ? lastError : new Error('Request failed')
 }
 
 export const api = {
@@ -266,5 +286,35 @@ export const api = {
     request<{ groups: DocumentGroup[]; repo: RepoStatus }>('/api/groups', {
       method: 'POST',
       body: JSON.stringify({ groups }),
+    }),
+
+  createCompareSession: (baseFile: File, compareFile: File) => {
+    const fd = new FormData()
+    fd.append('base_file', baseFile)
+    fd.append('compare_file', compareFile)
+    return request<CompareSessionResponse>('/api/compare/session', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  getCompareDiff: (sessionId: string, swapped = false) =>
+    request<DiffPayload>(
+      `/api/compare/diff/${encodeURIComponent(sessionId)}?swapped=${swapped ? 'true' : 'false'}`
+    ),
+
+  getCompareVisualDiff: (sessionId: string, swapped = false, dpi = 120) =>
+    request<VisualDiffPayload>(
+      `/api/compare/visual/${encodeURIComponent(sessionId)}?swapped=${swapped ? 'true' : 'false'}&dpi=${dpi}`
+    ),
+
+  getCompareRichHtmlDiff: (sessionId: string, swapped = false) =>
+    request<RichHtmlDiffPayload>(
+      `/api/compare/rich-diff/${encodeURIComponent(sessionId)}?swapped=${swapped ? 'true' : 'false'}`
+    ),
+
+  deleteCompareSession: (sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/compare/session/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
     }),
 }

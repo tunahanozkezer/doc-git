@@ -6,9 +6,11 @@ import asyncio
 import json
 import mimetypes
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -20,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from docgit import __version__
-from docgit.diff_engine import diff_raw_bytes
+from docgit.diff_engine import diff_extracted_documents, diff_raw_bytes
 from docgit.extractors import SUPPORTED_EXTENSIONS, extract_document
 from docgit.git_engine import DocGitRepo, GitError, is_temp_lock_file
 from docgit.partial_revert import (
@@ -241,6 +243,8 @@ class RepoState:
         self.active_sse_clients = 0
         self.last_client_ts = time.monotonic()
         self.prewarmer: VisualPrewarmer | None = VisualPrewarmer() if enable_visual_prewarm else None
+        self.compare_lock = threading.Lock()
+        self.compare_sessions: dict[str, dict[str, Any]] = {}
 
 
 def create_app(
@@ -739,14 +743,17 @@ def create_app(
         if base_bytes is None and compare_bytes is None:
             raise HTTPException(status_code=404, detail=f"Document '{path}' not found in '{base}' or '{compare}'.")
 
-        return compute_visual_diff(
-            base_bytes=base_bytes,
-            compare_bytes=compare_bytes,
-            filename=path,
-            base_label=base,
-            compare_label=compare,
-            dpi=dpi,
-        )
+        try:
+            return compute_visual_diff(
+                base_bytes=base_bytes,
+                compare_bytes=compare_bytes,
+                filename=path,
+                base_label=base,
+                compare_label=compare,
+                dpi=dpi,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Visual diff rendering failed: {exc}") from exc
 
     @app.get("/api/visual/image/{cache_key}/{image_name}")
     def get_visual_image(cache_key: str, image_name: str) -> Response:
@@ -783,6 +790,151 @@ def create_app(
             )
         finally:
             trim_render_memory()
+
+    # ------------------------------------------------------------------
+    # Standalone Ad-Hoc Document Compare (100% independent of Git repos)
+    # ------------------------------------------------------------------
+
+    _MAX_COMPARE_SESSIONS = 10
+
+    def _get_compare_session(session_id: str) -> dict[str, Any]:
+        with state.compare_lock:
+            sess = state.compare_sessions.get(session_id)
+            if sess is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Comparison session expired or not found. Please upload the two documents again.",
+                )
+            sess["last_used"] = time.monotonic()
+            return sess
+
+    def _session_pair(sess: dict[str, Any], swapped: bool) -> tuple[bytes, str, bytes, str]:
+        if swapped:
+            return (
+                sess["compare_bytes"],
+                sess["compare_name"],
+                sess["base_bytes"],
+                sess["base_name"],
+            )
+        return (
+            sess["base_bytes"],
+            sess["base_name"],
+            sess["compare_bytes"],
+            sess["compare_name"],
+        )
+
+    def _compute_session_diff(sess: dict[str, Any], swapped: bool) -> dict[str, Any]:
+        b_bytes, b_name, c_bytes, c_name = _session_pair(sess, swapped)
+        b_doc = extract_document(b_bytes, b_name)
+        c_doc = extract_document(c_bytes, c_name)
+        payload = diff_extracted_documents(
+            base_doc=b_doc,
+            compare_doc=c_doc,
+            filename=c_name,
+            base_label=b_name,
+            compare_label=c_name,
+        )
+        # Standalone compare never mutates files or touches Git
+        payload["can_partial_revert"] = False
+        return payload
+
+    @app.post("/api/compare/session")
+    async def create_compare_session(
+        base_file: UploadFile = File(...),
+        compare_file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        b_name = Path(base_file.filename or "base_document").name
+        c_name = Path(compare_file.filename or "compare_document").name
+        b_bytes = await base_file.read()
+        c_bytes = await compare_file.read()
+
+        session_id = secrets.token_hex(12)
+        sess = {
+            "id": session_id,
+            "base_name": b_name,
+            "compare_name": c_name,
+            "base_bytes": b_bytes,
+            "compare_bytes": c_bytes,
+            "base_size": len(b_bytes),
+            "compare_size": len(c_bytes),
+            "created_at": time.time(),
+            "last_used": time.monotonic(),
+        }
+        with state.compare_lock:
+            state.compare_sessions[session_id] = sess
+            if len(state.compare_sessions) > _MAX_COMPARE_SESSIONS:
+                oldest = sorted(
+                    state.compare_sessions.items(),
+                    key=lambda kv: kv[1].get("last_used", 0.0),
+                )
+                for old_id, _ in oldest[: len(state.compare_sessions) - _MAX_COMPARE_SESSIONS]:
+                    state.compare_sessions.pop(old_id, None)
+
+        diff_payload = _compute_session_diff(sess, swapped=False)
+        return {
+            "session_id": session_id,
+            "base_name": b_name,
+            "compare_name": c_name,
+            "base_size": len(b_bytes),
+            "compare_size": len(c_bytes),
+            "diff": diff_payload,
+        }
+
+    @app.get("/api/compare/diff/{session_id}")
+    def get_compare_session_diff(
+        session_id: str,
+        swapped: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        sess = _get_compare_session(session_id)
+        return _compute_session_diff(sess, swapped=swapped)
+
+    @app.get("/api/compare/visual/{session_id}")
+    def get_compare_session_visual(
+        session_id: str,
+        dpi: int = Query(default=120, ge=72, le=220),
+        swapped: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        sess = _get_compare_session(session_id)
+        b_bytes, b_name, c_bytes, c_name = _session_pair(sess, swapped)
+        try:
+            payload = compute_visual_diff(
+                base_bytes=b_bytes,
+                compare_bytes=c_bytes,
+                filename=c_name,
+                base_filename=b_name,
+                base_label=b_name,
+                compare_label=c_name,
+                dpi=dpi,
+            )
+            payload = dict(payload)
+            payload["can_visual_discard"] = False
+            return payload
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Visual diff rendering failed: {exc}") from exc
+
+    @app.get("/api/compare/rich-diff/{session_id}")
+    def get_compare_session_rich(
+        session_id: str,
+        swapped: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        sess = _get_compare_session(session_id)
+        b_bytes, b_name, c_bytes, c_name = _session_pair(sess, swapped)
+        if not (b_name.lower().endswith(".docx") and c_name.lower().endswith(".docx")):
+            return {"available": False, "blocks": []}
+        try:
+            return compute_rich_html_diff(
+                base_bytes=b_bytes,
+                compare_bytes=c_bytes,
+                filename=c_name,
+            )
+        finally:
+            trim_render_memory()
+
+    @app.delete("/api/compare/session/{session_id}")
+    def delete_compare_session(session_id: str) -> dict[str, Any]:
+        with state.compare_lock:
+            existed = state.compare_sessions.pop(session_id, None) is not None
+        return {"deleted": existed}
 
     @app.get("/api/document")
     def inspect_document(
@@ -920,6 +1072,12 @@ def create_app(
             candidate = STATIC_DIR / full_path
             if full_path and candidate.exists() and candidate.is_file():
                 return FileResponse(str(candidate))
-            return FileResponse(str(STATIC_DIR / "index.html"))
+            return FileResponse(
+                str(STATIC_DIR / "index.html"),
+                headers={
+                    "Cache-Control": "no-store, no-cache, must-revalidate",
+                    "Pragma": "no-cache",
+                },
+            )
 
     return app

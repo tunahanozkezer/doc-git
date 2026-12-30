@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Check,
   ChevronDown,
   CloudDownload,
@@ -33,6 +34,7 @@ import { FileCategoryIcon, formatBytes, StatusPill } from './components/FileBadg
 import { GroupsModal } from './components/GroupsModal'
 import { HistoryView } from './components/HistoryView'
 import { ProjectSwitcher } from './components/ProjectSwitcher'
+import { QuickCompareView } from './components/QuickCompareView'
 import { RepoModal } from './components/RepoModal'
 import { SyncPanel } from './components/SyncPanel'
 import type { ChangeItem, CommitInfo, DocumentGroup, ProjectInfo, RepoStatus, RevertTarget } from './types'
@@ -72,6 +74,16 @@ export default function App() {
   const [commits, setCommits] = useState<CommitInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<SidebarTab>('changes')
+  const [quickCompareMode, setQuickCompareMode] = useState(false)
+  const [quickCompareMounted, setQuickCompareMounted] = useState(false)
+
+  const toggleQuickCompare = useCallback((next?: boolean) => {
+    setQuickCompareMode((prev) => {
+      const target = typeof next === 'boolean' ? next : !prev
+      if (target) setQuickCompareMounted(true)
+      return target
+    })
+  }, [])
 
   // Selected document & diff refs
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
@@ -620,6 +632,7 @@ export default function App() {
       setSyncLog([])
       setSelectedFile(null)
       setTab('changes')
+      setQuickCompareMode(false)
       await loadRepo(true)
       notify(`Switched to project "${project.name}"`, 'success')
     } catch (err) {
@@ -1078,7 +1091,7 @@ export default function App() {
         <div className="flex items-center gap-3 min-w-0">
           {/* Brand + Sidebar Collapse/Expand Toggle */}
           <div className="flex items-center gap-2 shrink-0">
-            {repo?.is_git_repo && (
+            {repo?.is_git_repo && !quickCompareMode && (
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed((c) => !c)}
@@ -1179,10 +1192,25 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Sync Toolbar + Dark Theme Toggle */}
+        {/* Right Sync Toolbar + Quick Compare + Dark Theme Toggle */}
         <div className="flex items-center gap-2 shrink-0">
-          {repo?.is_git_repo && (
+          <button
+            type="button"
+            onClick={() => toggleQuickCompare()}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition ${
+              quickCompareMode
+                ? 'bg-violet-600 hover:bg-violet-700 border-violet-600 text-white shadow-sm'
+                : 'border-violet-200 dark:border-violet-800/80 bg-violet-50/70 dark:bg-violet-950/40 hover:bg-violet-100 dark:hover:bg-violet-950/70 text-violet-700 dark:text-violet-300'
+            }`}
+            title="Compare any two documents (v1 vs v2) outside of Git version control"
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            Quick Compare
+          </button>
+
+          {repo?.is_git_repo && !quickCompareMode && (
             <>
+              <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
               <button
                 onClick={() => handleFetch()}
                 disabled={busyAction !== null || repo.remotes.length === 0}
@@ -1323,7 +1351,18 @@ export default function App() {
         </div>
       </header>
 
-      {/* Body */}
+      {/* Standalone Quick Compare Module (mounted on first open and preserved across switches) */}
+      {quickCompareMounted && (
+        <div className={quickCompareMode ? 'flex-1 flex min-h-0' : 'hidden'}>
+          <QuickCompareView
+            hasGitRepo={Boolean(repo?.is_git_repo)}
+            onBackToRepo={() => toggleQuickCompare(false)}
+          />
+        </div>
+      )}
+
+      {/* Body (Version Track Workspace) */}
+      <div className={quickCompareMode ? 'hidden' : 'flex-1 flex flex-col min-h-0'}>
       {loading ? (
         <div className="flex-1 flex items-center justify-center text-slate-500 dark:text-slate-400 gap-2">
           <Loader2 className="w-5 h-5 animate-spin text-indigo-600 dark:text-indigo-400" />
@@ -1375,6 +1414,15 @@ export default function App() {
                 Initialize Current Folder
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => toggleQuickCompare(true)}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/40 hover:bg-violet-100 dark:hover:bg-violet-950/70 text-violet-700 dark:text-violet-300 text-sm font-semibold transition"
+            >
+              <ArrowLeftRight className="w-4 h-4" />
+              Quick Compare Two Documents (No Git)
+            </button>
 
             <button
               onClick={() => setShowRepoModal(true)}
@@ -2211,6 +2259,7 @@ export default function App() {
           </main>
         </div>
       )}
+      </div>
 
       {/* Modals */}
       {showRepoModal && (

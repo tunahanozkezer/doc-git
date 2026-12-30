@@ -56,7 +56,7 @@ type StageActionMode = 'stage' | 'unstage' | null
 
 type ContentMode = 'visual' | 'formatted' | 'grid' | 'text'
 
-const VISUAL_EXTENSIONS = new Set([
+export const VISUAL_EXTENSIONS = new Set([
   '.pdf',
   '.docx',
   '.doc',
@@ -81,7 +81,7 @@ interface WordSpanActions {
   onRevertWord: (opIndex: number) => void
 }
 
-function SpanList({
+export function SpanList({
   spans,
   mode,
   wordActions,
@@ -222,6 +222,7 @@ export function DiffViewer({
   const [visual, setVisual] = useState<VisualDiffPayload | null>(null)
   const [visualLoading, setVisualLoading] = useState(false)
   const [visualError, setVisualError] = useState<string | null>(null)
+  const [visualRetryToken, setVisualRetryToken] = useState(0)
 
   const [richHtml, setRichHtml] = useState<RichHtmlDiffPayload | null>(null)
   const [richLoading, setRichLoading] = useState(false)
@@ -320,7 +321,7 @@ export function DiffViewer({
     return () => {
       cancelled = true
     }
-  }, [contentMode, supportsVisual, supportsFormattedHtml, filePath, baseRef, compareRef, refreshToken])
+  }, [contentMode, supportsVisual, supportsFormattedHtml, filePath, baseRef, compareRef, refreshToken, visualRetryToken])
 
   useEffect(() => {
     if (contentMode !== 'formatted' || !supportsFormattedHtml) return
@@ -811,6 +812,7 @@ export function DiffViewer({
               revertingKey={revertingKey}
               onRevert={handlePartialRevert}
               onStageAction={handleStageAction}
+              onRetry={() => setVisualRetryToken((n) => n + 1)}
             />
           </>
         ) : contentMode === 'formatted' ? (
@@ -1475,7 +1477,7 @@ function RichDocxTableDiff({
   )
 }
 
-function FormattedHtmlDiffPane({
+export function FormattedHtmlDiffPane({
   richHtml,
   loading,
   viewMode,
@@ -1829,7 +1831,7 @@ function FormattedHtmlDiffPane({
   )
 }
 
-function SpreadsheetDiffView({
+export function SpreadsheetDiffView({
   sheet,
   viewMode,
   onlyChanges,
@@ -1882,6 +1884,18 @@ function SpreadsheetDiffView({
   applyRef.current = applyGridZoom
 
   useEffect(() => {
+    const findOuter = (node: HTMLElement): HTMLElement | null => {
+      let cur = node.parentElement
+      while (cur) {
+        const oy = window.getComputedStyle(cur).overflowY
+        if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight > cur.clientHeight + 1) {
+          return cur
+        }
+        cur = cur.parentElement
+      }
+      return (document.scrollingElement as HTMLElement | null) ?? null
+    }
+
     const attach = (el: HTMLDivElement | null, side: 'base' | 'compare' | 'both') => {
       if (!el) return () => {}
       const handler = (e: WheelEvent) => {
@@ -1890,6 +1904,37 @@ function SpreadsheetDiffView({
           e.stopPropagation()
           if (side === 'base' || side === 'compare') setActiveSide(side)
           applyRef.current(side, (z) => z + (e.deltaY < 0 ? 15 : -15))
+          return
+        }
+        const outer = findOuter(el)
+        if (!outer) return
+        const norm = (v: number) =>
+          e.deltaMode === 1 ? v * 32 : e.deltaMode === 2 ? v * Math.max(240, outer.clientHeight * 0.85) : v
+        if (e.shiftKey) {
+          const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX
+          if (raw !== 0) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += norm(raw)
+          }
+          return
+        }
+        if (e.deltaY !== 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+          const dy = norm(e.deltaY)
+          const maxInner = Math.max(0, el.scrollHeight - el.clientHeight)
+          if (maxInner <= 1) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += dy
+          } else if (dy > 0 && maxInner - el.scrollTop <= 1.5) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += dy
+          } else if (dy < 0 && el.scrollTop <= 1.5) {
+            e.preventDefault()
+            e.stopPropagation()
+            outer.scrollTop += dy
+          }
         }
       }
       el.addEventListener('wheel', handler, { passive: false })
