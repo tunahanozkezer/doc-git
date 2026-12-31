@@ -297,6 +297,7 @@ export interface VisualPageDiff {
   region_count: number
   width: number
   height: number
+  spacer_count?: number
   base_exists: boolean
   compare_exists: boolean
   regions?: VisualRegionDiff[]

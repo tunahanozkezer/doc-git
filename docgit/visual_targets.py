@@ -653,21 +653,23 @@ class VisualTargetResolver:
             rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
             b_box = rp["base_box"] if rp is not None else box
             c_box = rp["comp_box"] if rp is not None else box
-            is_shifted_pair = rp is not None and b_box != c_box
+            clip_b_box = rp.get("raw_base_box", b_box) if rp is not None else b_box
+            clip_c_box = rp.get("raw_comp_box", c_box) if rp is not None else c_box
+            is_shifted_pair = rp is not None and (clip_b_box != clip_c_box or b_box != c_box)
 
             clip_margin = 0.5 if rp is not None else 2.0
             b_txt = (
                 _extract_pdf_clip_text(
-                    base_pdf_page, self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=clip_margin)
+                    base_pdf_page, self._box_to_pdf_rect(clip_b_box, zoom, base_pdf_page or ref_page, margin=clip_margin)
                 )
-                if b_box is not None
+                if clip_b_box is not None
                 else ""
             )
             c_txt = (
                 _extract_pdf_clip_text(
-                    comp_pdf_page, self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=clip_margin)
+                    comp_pdf_page, self._box_to_pdf_rect(clip_c_box, zoom, comp_pdf_page or ref_page, margin=clip_margin)
                 )
-                if c_box is not None
+                if clip_c_box is not None
                 else ""
             )
             fallback = (
@@ -678,7 +680,7 @@ class VisualTargetResolver:
                 else f"Visual region {r_idx + 1}"
             )
             label = _format_change_label(b_txt, c_txt, fallback)
-            rect = self._box_to_pdf_rect(c_box or box, zoom, ref_page, margin=0.0)
+            rect = self._box_to_pdf_rect(clip_c_box or box, zoom, ref_page, margin=0.0)
             if ref_page is not None:
                 rect = rect & ref_page.rect
             # Only offer coordinate-stamp pdf_region revert when base & compare align at the same rect
@@ -814,10 +816,12 @@ class VisualTargetResolver:
             rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
             b_box = rp["base_box"] if rp is not None else box
             c_box = rp["comp_box"] if rp is not None else box
+            clip_b_box = rp.get("raw_base_box", b_box) if rp is not None else b_box
+            clip_c_box = rp.get("raw_comp_box", c_box) if rp is not None else c_box
             margin = 0.5 if rp is not None else 3.0
 
-            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
-            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            b_rect = self._box_to_pdf_rect(clip_b_box, zoom, base_pdf_page or ref_page, margin=margin) if clip_b_box else None
+            c_rect = self._box_to_pdf_rect(clip_c_box, zoom, comp_pdf_page or ref_page, margin=margin) if clip_c_box else None
             b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
             c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
 
@@ -1126,8 +1130,10 @@ class VisualTargetResolver:
                 )
                 continue
 
-            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
-            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            clip_b_box = rp.get("raw_base_box", b_box) if rp is not None else b_box
+            clip_c_box = rp.get("raw_comp_box", c_box) if rp is not None else c_box
+            b_rect = self._box_to_pdf_rect(clip_b_box, zoom, base_pdf_page or ref_page, margin=margin) if clip_b_box else None
+            c_rect = self._box_to_pdf_rect(clip_c_box, zoom, comp_pdf_page or ref_page, margin=margin) if clip_c_box else None
             b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
             c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
 
@@ -1307,12 +1313,16 @@ class VisualTargetResolver:
             rp = region_pairs[r_idx] if (region_pairs and r_idx < len(region_pairs)) else None
             b_box = rp["base_box"] if rp is not None else box
             c_box = rp["comp_box"] if rp is not None else box
+            clip_b_box = rp.get("raw_base_box", b_box) if rp is not None else b_box
+            clip_c_box = rp.get("raw_comp_box", c_box) if rp is not None else c_box
             margin = 0.5 if rp is not None else 3.0
-            b_rect = self._box_to_pdf_rect(b_box, zoom, base_pdf_page or ref_page, margin=margin) if b_box else None
-            c_rect = self._box_to_pdf_rect(c_box, zoom, comp_pdf_page or ref_page, margin=margin) if c_box else None
+            b_rect = self._box_to_pdf_rect(clip_b_box, zoom, base_pdf_page or ref_page, margin=margin) if clip_b_box else None
+            c_rect = self._box_to_pdf_rect(clip_c_box, zoom, comp_pdf_page or ref_page, margin=margin) if clip_c_box else None
             b_txt = _extract_pdf_clip_text(base_pdf_page, b_rect) if b_rect is not None else ""
             c_txt = _extract_pdf_clip_text(comp_pdf_page, c_rect) if c_rect is not None else ""
-            norm_box = (box[0] / w, box[1] / h, box[2] / w, box[3] / h)
+            raw_ref = clip_c_box or clip_b_box or box
+            raw_h = max(1.0, float(ref_page.rect.height) * zoom) if ref_page is not None else float(h)
+            norm_box = (raw_ref[0] / w, raw_ref[1] / raw_h, raw_ref[2] / w, raw_ref[3] / raw_h)
 
             scored: list[tuple[float, dict[str, Any]]] = []
             bb_toks = _tokens(b_txt)

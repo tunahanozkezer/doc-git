@@ -875,6 +875,21 @@ function VisualPageCard({
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-xs font-bold text-slate-800 dark:text-slate-100">Page {page.page}</span>
           {statusBadge}
+          {viewMode === 'side-by-side' && (page.spacer_count ?? 0) > 0 && (
+            <span
+              className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700"
+              title="Hatched cool-slate bands indicate vertical alignment spacers inserted so matching lines/rows stay side-by-side"
+            >
+              <span
+                className="w-3.5 h-2.5 rounded-[3px] border border-slate-400/90 inline-block shrink-0"
+                style={{
+                  backgroundImage:
+                    'repeating-linear-gradient(135deg, #ebf1f8 0px, #ebf1f8 3px, #cbd8e8 3px, #cbd8e8 5px)',
+                }}
+              />
+              {page.spacer_count} aligned gap{page.spacer_count === 1 ? '' : 's'}
+            </span>
+          )}
           {hasAnyAction && page.status === 'modified' && discardableRegions.length > 0 && (
             <button
               type="button"

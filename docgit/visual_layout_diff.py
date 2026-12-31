@@ -15,13 +15,15 @@ redline overlay whenever vertical layout shift occurs.
 from __future__ import annotations
 
 import difflib
+from functools import lru_cache
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 
 _SHIFT_TOL_PT = 3.0
 _WHITE_FILL_THRESHOLD = 0.98
+_MIN_SPACER_PX = 8
 
 
 def _normalize_fill(fill: Any) -> tuple[float, ...] | None:
@@ -579,10 +581,10 @@ def _match_tables(
 def _diff_table_rows(
     b_tbl: dict[str, Any],
     c_tbl: dict[str, Any],
-) -> tuple[list[dict[str, Any]], int, bool]:
+) -> tuple[list[dict[str, Any]], int, bool, list[dict[str, Any]]]:
     """Compare two matched tables row-by-row and cell-by-cell.
 
-    Returns (changes, shifted_row_count, row_count_changed).
+    Returns (changes, shifted_row_count, row_count_changed, sync_anchors).
     """
     b_rows = b_tbl["rows"]
     c_rows = c_tbl["rows"]
@@ -591,6 +593,7 @@ def _diff_table_rows(
     sm = difflib.SequenceMatcher(None, b_sigs, c_sigs, autojunk=False)
 
     changes: list[dict[str, Any]] = []
+    anchors: list[dict[str, Any]] = []
     shifted_rows = 0
 
     def _compare_paired_row(br: dict[str, Any], cr: dict[str, Any]) -> None:
@@ -599,6 +602,16 @@ def _diff_table_rows(
         cy0, cy1 = cr["bbox"][1], cr["bbox"][3]
         if abs(by0 - cy0) > _SHIFT_TOL_PT or abs((by1 - by0) - (cy1 - cy0)) > _SHIFT_TOL_PT:
             shifted_rows += 1
+        anchors.append(
+            {
+                "b_y0": by0,
+                "b_y1": by1,
+                "c_y0": cy0,
+                "c_y1": cy1,
+                "is_table": True,
+                "weight": max(1.0, (br["bbox"][2] - br["bbox"][0]) + (cr["bbox"][2] - cr["bbox"][0])),
+            }
+        )
 
         b_cells = br["cells"]
         c_cells = cr["cells"]
@@ -766,28 +779,44 @@ def _diff_table_rows(
                         }
                     )
 
-    return changes, shifted_rows, (len(b_rows) != len(c_rows))
+    return changes, shifted_rows, (len(b_rows) != len(c_rows)), anchors
 
 
 def _diff_non_table_lines(
     b_lines: list[dict[str, Any]],
     c_lines: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     """Align and diff non-table text lines across Base and Compare."""
     if not b_lines and not c_lines:
-        return [], 0
+        return [], 0, []
 
     b_texts = [ln["text"] for ln in b_lines]
     c_texts = [ln["text"] for ln in c_lines]
     sm = difflib.SequenceMatcher(None, b_texts, c_texts, autojunk=False)
 
     changes: list[dict[str, Any]] = []
+    anchors: list[dict[str, Any]] = []
     shifted_lines = 0
 
     def _compare_paired_line(bl: dict[str, Any], cl: dict[str, Any]) -> None:
         nonlocal shifted_lines
-        if abs(bl["bbox"][1] - cl["bbox"][1]) > _SHIFT_TOL_PT:
+        bx0, by0, bx1, by1 = bl["bbox"]
+        cx0, cy0, cx1, cy1 = cl["bbox"]
+        if abs(by0 - cy0) > _SHIFT_TOL_PT:
             shifted_lines += 1
+        min_w = max(1.0, min(bx1 - bx0, cx1 - cx0))
+        x_ov = max(0.0, min(bx1, cx1) - max(bx0, cx0)) / min_w
+        if x_ov >= 0.25:
+            anchors.append(
+                {
+                    "b_y0": by0,
+                    "b_y1": by1,
+                    "c_y0": cy0,
+                    "c_y1": cy1,
+                    "is_table": False,
+                    "weight": max(1.0, (bx1 - bx0) + (cx1 - cx0)),
+                }
+            )
 
         if bl["text"] == cl["text"]:
             if bl["style"] != cl["style"]:
@@ -942,21 +971,22 @@ def _diff_non_table_lines(
                         }
                     )
 
-    return changes, shifted_lines
+    return changes, shifted_lines, anchors
 
 
 def _diff_embedded_images(
     b_imgs: list[dict[str, Any]],
     c_imgs: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     """Match embedded images by digest and spatial proximity."""
     if not b_imgs and not c_imgs:
-        return [], 0
+        return [], 0, []
 
     used_b: set[int] = set()
     used_c: set[int] = set()
     shifted_imgs = 0
     changes: list[dict[str, Any]] = []
+    anchors: list[dict[str, Any]] = []
 
     # 1. Exact digest matches (nearest y if same digest occurs multiple times)
     for bi, bim in enumerate(b_imgs):
@@ -977,6 +1007,17 @@ def _diff_embedded_images(
             used_c.add(best_ci)
             if best_dy > _SHIFT_TOL_PT:
                 shifted_imgs += 1
+            cim = c_imgs[best_ci]
+            anchors.append(
+                {
+                    "b_y0": bim["bbox"][1],
+                    "b_y1": bim["bbox"][3],
+                    "c_y0": cim["bbox"][1],
+                    "c_y1": cim["bbox"][3],
+                    "is_table": False,
+                    "weight": max(1.0, (bim["bbox"][2] - bim["bbox"][0]) * 1.5),
+                }
+            )
 
     # 2. Pair remaining overlapping images as modified
     rem_b = [i for i in range(len(b_imgs)) if i not in used_b]
@@ -1028,7 +1069,7 @@ def _diff_embedded_images(
             }
         )
 
-    return changes, shifted_imgs
+    return changes, shifted_imgs, anchors
 
 
 def _diff_residual_drawings(
@@ -1101,6 +1142,479 @@ def _pdf_rect_to_px_box(
     return (x0, y0, x1, y1)
 
 
+def _extract_layout_spans_px(
+    layout: dict[str, Any],
+    zoom: float,
+    img_w: int,
+    img_h: int,
+) -> tuple[list[tuple[int, int, bool]], int, int, int]:
+    """Return (vertical_spans, content_x0, content_x1, content_bottom_y) in pixel coords."""
+    ox, oy = layout["origin"]
+    spans: list[tuple[int, int, bool]] = []
+    min_x = img_w
+    max_x = 0
+    max_y = 0
+
+    def _add_rect(r: tuple[float, float, float, float], is_table: bool) -> None:
+        nonlocal min_x, max_x, max_y
+        x0 = max(0, min(img_w - 1, int(round((r[0] - ox) * zoom))))
+        y0 = max(0, min(img_h, int(round((r[1] - oy) * zoom))))
+        x1 = max(x0 + 1, min(img_w, int(round((r[2] - ox) * zoom))))
+        y1 = max(y0 + 1, min(img_h, int(round((r[3] - oy) * zoom))))
+        spans.append((y0, y1, is_table))
+        if x0 < min_x:
+            min_x = x0
+        if x1 > max_x:
+            max_x = x1
+        if y1 > max_y:
+            max_y = y1
+
+    for tbl in layout.get("tables", []):
+        for row in tbl.get("rows", []):
+            _add_rect(row["bbox"], True)
+    for ln in layout.get("lines", []):
+        _add_rect(ln["bbox"], False)
+    for im in layout.get("images", []):
+        _add_rect(im["bbox"], False)
+
+    if min_x >= max_x:
+        min_x, max_x = 12, max(13, img_w - 12)
+    return spans, min_x, max_x, max_y
+
+
+def _select_monotonic_anchors(
+    raw_anchors: list[dict[str, Any]],
+    b_origin: tuple[float, float],
+    c_origin: tuple[float, float],
+    zoom: float,
+    img_h: int,
+) -> list[tuple[int, int, int, int, bool, float]]:
+    """Convert anchors to pixel coords and pick the max-weight strictly monotonic chain."""
+    if not raw_anchors:
+        return []
+
+    boy = b_origin[1]
+    coy = c_origin[1]
+    px_anchors: list[tuple[int, int, int, int, bool, float]] = []
+    for a in raw_anchors:
+        b0 = max(0, min(img_h, int(round((a["b_y0"] - boy) * zoom))))
+        b1 = max(b0 + 1, min(img_h, int(round((a["b_y1"] - boy) * zoom))))
+        c0 = max(0, min(img_h, int(round((a["c_y0"] - coy) * zoom))))
+        c1 = max(c0 + 1, min(img_h, int(round((a["c_y1"] - coy) * zoom))))
+        px_anchors.append((b0, b1, c0, c1, bool(a.get("is_table", False)), float(a.get("weight", 1.0))))
+
+    # Sort by Base top Y, preferring wider/higher-weight elements at the same vertical band
+    px_anchors.sort(key=lambda item: (item[0], -item[5]))
+
+    # Deduplicate anchors overlapping vertically on Base (e.g. side-by-side tables on the same row)
+    dedup_b: list[tuple[int, int, int, int, bool, float]] = []
+    for item in px_anchors:
+        if not dedup_b:
+            dedup_b.append(item)
+            continue
+        prev = dedup_b[-1]
+        if item[0] < prev[1] - 2:
+            if item[5] > prev[5]:
+                dedup_b[-1] = item
+        else:
+            dedup_b.append(item)
+
+    # Weighted Longest Increasing Subsequence enforcing non-overlapping monotonicity on Compare too
+    n = len(dedup_b)
+    dp = [item[5] for item in dedup_b]
+    parent = [-1] * n
+    for i in range(n):
+        bi0, _bi1, ci0, _ci1, _it, wi = dedup_b[i]
+        for j in range(i):
+            _bj0, bj1, _cj0, cj1, _jt, _wj = dedup_b[j]
+            if bi0 >= bj1 - 2 and ci0 >= cj1 - 2:
+                cand = dp[j] + wi
+                if cand > dp[i]:
+                    dp[i] = cand
+                    parent[i] = j
+
+    best_idx = max(range(n), key=lambda k: dp[k])
+    chain: list[tuple[int, int, int, int, bool, float]] = []
+    cur = best_idx
+    while cur != -1:
+        chain.append(dedup_b[cur])
+        cur = parent[cur]
+    chain.reverse()
+    return chain
+
+
+def _slices_any_span(y: int, spans: list[tuple[int, int, bool]]) -> bool:
+    for sy0, sy1, is_table in spans:
+        tol = 4 if is_table else 3
+        if sy0 + tol < y < sy1 - tol:
+            return True
+    return False
+
+
+def _build_alignment_plan(
+    raw_anchors: list[dict[str, Any]],
+    b_layout: dict[str, Any],
+    c_layout: dict[str, Any],
+    img_w: int,
+    img_h: int,
+    zoom: float,
+) -> dict[str, Any] | None:
+    """Compute safe monotonic horizontal cut pairs (b_y, c_y) that align shifted content."""
+    chain = _select_monotonic_anchors(
+        raw_anchors, b_layout["origin"], c_layout["origin"], zoom, img_h
+    )
+    if not chain:
+        return None
+
+    b_spans, b_x0, b_x1, b_bottom = _extract_layout_spans_px(b_layout, zoom, img_w, img_h)
+    c_spans, c_x0, c_x1, c_bottom = _extract_layout_spans_px(c_layout, zoom, img_w, img_h)
+
+    cuts: list[tuple[int, int]] = [(0, 0)]
+    prev_b = 0
+    prev_c = 0
+
+    def _try_add_cut(b_cut: int, c_cut: int) -> bool:
+        nonlocal prev_b, prev_c
+        b_cut = max(prev_b, min(img_h, int(b_cut)))
+        c_cut = max(prev_c, min(img_h, int(c_cut)))
+        if b_cut == prev_b and c_cut == prev_c:
+            return False
+        if abs((c_cut - prev_c) - (b_cut - prev_b)) < _MIN_SPACER_PX:
+            return False
+        if _slices_any_span(b_cut, b_spans) or _slices_any_span(c_cut, c_spans):
+            return False
+        cuts.append((b_cut, c_cut))
+        prev_b = b_cut
+        prev_c = c_cut
+        return True
+
+    for b0, b1, c0, c1, is_table, _w in chain:
+        gap_top = (c0 - prev_c) - (b0 - prev_b)
+        if abs(gap_top) >= _MIN_SPACER_PX:
+            if is_table:
+                _try_add_cut(b0, c0)
+            else:
+                b_prev_end = max((s[1] for s in b_spans if s[1] <= b0 + 2), default=0)
+                c_prev_end = max((s[1] for s in c_spans if s[1] <= c0 + 2), default=0)
+                b_clear = max(0, b0 - max(prev_b, b_prev_end))
+                c_clear = max(0, c0 - max(prev_c, c_prev_end))
+                min_clear = min(b_clear, c_clear)
+                # When both sides share a tall blank margin (e.g. above a footer), place the cut
+                # right beneath the last body line so the spacer sits opposite the added/deleted text.
+                if min_clear > 18:
+                    margin = min_clear - 8
+                else:
+                    margin = min(6, min_clear // 2)
+                if not _try_add_cut(b0 - margin, c0 - margin):
+                    # Retry directly at a tighter margin if shared margin collided with an edge span
+                    tight = min(4, min_clear // 2)
+                    _try_add_cut(b0 - tight, c0 - tight)
+
+        # For table rows whose height expanded/shrank, place a cut cleanly at the row's bottom border
+        if is_table:
+            gap_bot = (c1 - prev_c) - (b1 - prev_b)
+            if abs(gap_bot) >= _MIN_SPACER_PX:
+                _try_add_cut(b1, c1)
+
+    if len(cuts) < 2:
+        return None
+
+    if cuts[-1] != (img_h, img_h):
+        cuts.append((img_h, img_h))
+
+    if len(cuts) < 3:
+        return None
+
+    sx0 = max(12, min(b_x0, c_x0) - 8)
+    sx1 = min(img_w - 12, max(b_x1, c_x1) + 8)
+    if sx1 - sx0 < 60:
+        sx0, sx1 = 12, max(13, img_w - 12)
+
+    return {
+        "cuts": cuts,
+        "content_x_span": (sx0, sx1),
+        "b_content_bottom": b_bottom,
+        "c_content_bottom": c_bottom,
+    }
+
+
+@lru_cache(maxsize=4)
+def _load_spacer_font(size: int = 11) -> ImageFont.ImageFont:
+    for name in ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"):
+        try:
+            return ImageFont.truetype(name, size=size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _draw_alignment_spacer(
+    img: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> None:
+    """Render a distinct, calm non-white alignment spacer band on the shorter side."""
+    w = x1 - x0
+    h = y1 - y0
+    if w < 10 or h < 4:
+        return
+
+    draw = ImageDraw.Draw(img)
+
+    # 1. Soft cool slate-blue fill (clearly distinct from white paper, crimson del, emerald add)
+    draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=(235, 241, 248))
+
+    # 2. Crisp 45-degree diagonal hatching clipped cleanly to the spacer rectangle
+    hatch_color = (206, 219, 235)
+    step = 12
+    for offset in range(-h, w + h, step):
+        # Segment along line x - x0 = offset + (y - y0)
+        p0x = x0 + offset
+        p0y = y0
+        p1x = x0 + offset + h
+        p1y = y1 - 1
+        # Clip to [x0, x1 - 1]
+        if p0x < x0:
+            diff = x0 - p0x
+            p0x = x0
+            p0y += diff
+        if p1x > x1 - 1:
+            diff = p1x - (x1 - 1)
+            p1x = x1 - 1
+            p1y -= diff
+        if p0y <= p1y and x0 <= p0x <= x1 - 1 and x0 <= p1x <= x1 - 1:
+            draw.line((p0x, p0y, p1x, p1y), fill=hatch_color, width=1)
+
+    # 3. Dashed top & bottom hairlines + subtle left slate accent bar
+    dash_color = (148, 163, 184)
+    dash_len = 6
+    gap_len = 5
+    for hx in range(x0, x1, dash_len + gap_len):
+        ex = min(x1 - 1, hx + dash_len - 1)
+        draw.line((hx, y0, ex, y0), fill=dash_color, width=1)
+        draw.line((hx, y1 - 1, ex, y1 - 1), fill=dash_color, width=1)
+
+    bar_w = min(3, max(2, w // 120))
+    draw.rectangle((x0, y0, x0 + bar_w - 1, y1 - 1), fill=(100, 116, 139))
+    draw.line((x1 - 1, y0, x1 - 1, y1 - 1), fill=(186, 200, 218), width=1)
+
+    # 4. Centered indicator: pill badge with vertical alignment icon when tall enough, else subtle dots
+    cx = (x0 + x1) // 2
+    cy = (y0 + y1) // 2
+    if h >= 24 and w >= 150:
+        font = _load_spacer_font(11)
+        label = "Aligned gap"
+        try:
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            ty_off = tb[1]
+        except Exception:
+            tw, th, ty_off = 66, 11, 0
+
+        icon_w = 10
+        pill_pad_x = 9
+        pill_w = min(w - 24, tw + icon_w + pill_pad_x * 2 + 4)
+        pill_h = min(h - 6, max(18, th + 8))
+        px0 = cx - pill_w // 2
+        py0 = cy - pill_h // 2
+        px1 = px0 + pill_w
+        py1 = py0 + pill_h
+        draw.rounded_rectangle(
+            (px0, py0, px1, py1),
+            radius=pill_h // 2,
+            fill=(248, 250, 252),
+            outline=(148, 163, 184),
+            width=1,
+        )
+
+        # Crisp vector up/down alignment arrow icon (font-independent)
+        ix = px0 + pill_pad_x + 3
+        icon_col = (71, 85, 105)
+        draw.line((ix, cy - 4, ix, cy + 4), fill=icon_col, width=1)
+        draw.polygon([(ix, cy - 5), (ix - 3, cy - 2), (ix + 3, cy - 2)], fill=icon_col)
+        draw.polygon([(ix, cy + 5), (ix - 3, cy + 2), (ix + 3, cy + 2)], fill=icon_col)
+
+        tx = px0 + pill_pad_x + icon_w + 2
+        ty = cy - (th // 2) - ty_off
+        draw.text((tx, ty), label, fill=(71, 85, 105), font=font)
+    elif h >= 10 and w >= 60:
+        dot_col = (100, 116, 139)
+        for dx in (-12, 0, 12):
+            draw.ellipse((cx + dx - 1, cy - 1, cx + dx + 1, cy + 1), fill=dot_col)
+
+
+def _is_mostly_blank(img_crop: Image.Image, threshold: float = 0.975) -> bool:
+    if img_crop.width <= 0 or img_crop.height <= 0:
+        return True
+    gray = img_crop.convert("L")
+    hist = gray.histogram()
+    total = max(1, img_crop.width * img_crop.height)
+    bright = sum(hist[245:256])
+    return (bright / total) >= threshold
+
+
+def align_page_images_with_spacers(
+    b_norm: Image.Image,
+    c_norm: Image.Image,
+    alignment_plan: dict[str, Any],
+    region_pairs: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Stretch Base and Compare into vertically aligned canvases with non-white spacers.
+
+    Returns ``None`` if no meaningful non-blank alignment spacer is needed.
+    """
+    cuts: list[tuple[int, int]] = alignment_plan["cuts"]
+    sx0, sx1 = alignment_plan["content_x_span"]
+    b_bottom = int(alignment_plan["b_content_bottom"])
+    c_bottom = int(alignment_plan["c_content_bottom"])
+    w, h = b_norm.size
+
+    # Build segments; trim redundant pure-white trailing margin on the final segment
+    segments: list[dict[str, int]] = []
+    out_y = 0
+    num_segs = len(cuts) - 1
+    for idx in range(num_segs):
+        b0, c0 = cuts[idx]
+        b1, c1 = cuts[idx + 1]
+        if idx == num_segs - 1 and b1 == h and c1 == h:
+            b_tail_content = max(0, b_bottom - b0)
+            c_tail_content = max(0, c_bottom - c0)
+            b_white = max(0, h - max(b0, b_bottom))
+            c_white = max(0, h - max(c0, c_bottom))
+            desired_tail = max(b_tail_content, c_tail_content) + min(b_white, c_white)
+            b1 = min(h, b0 + max(b_tail_content + 8, desired_tail))
+            c1 = min(h, c0 + max(c_tail_content + 8, desired_tail))
+
+        db = max(0, b1 - b0)
+        dc = max(0, c1 - c0)
+        seg_h = max(db, dc)
+        if seg_h == 0:
+            continue
+        segments.append(
+            {
+                "b0": b0,
+                "b1": b1,
+                "c0": c0,
+                "c1": c1,
+                "db": db,
+                "dc": dc,
+                "out_y": out_y,
+                "seg_h": seg_h,
+            }
+        )
+        out_y += seg_h
+
+    out_h = out_y
+    if out_h <= 0 or out_h > int(h * 2.4):
+        return None
+
+    b_aligned = Image.new("RGB", (w, out_h), (255, 255, 255))
+    c_aligned = Image.new("RGB", (w, out_h), (255, 255, 255))
+    c_aligned_plain = Image.new("RGB", (w, out_h), (255, 255, 255))
+
+    spacer_bands: list[dict[str, Any]] = []
+
+    for seg in segments:
+        b0, b1 = seg["b0"], seg["b1"]
+        c0, c1 = seg["c0"], seg["c1"]
+        db, dc = seg["db"], seg["dc"]
+        oy, sh = seg["out_y"], seg["seg_h"]
+
+        if db > 0:
+            b_aligned.paste(b_norm.crop((0, b0, w, b1)), (0, oy))
+        if dc > 0:
+            c_slice = c_norm.crop((0, c0, w, c1))
+            c_aligned.paste(c_slice, (0, oy))
+            c_aligned_plain.paste(c_slice, (0, oy))
+
+        if db < sh:
+            gy0, gy1 = oy + db, oy + sh
+            if gy1 - gy0 >= _MIN_SPACER_PX:
+                opp = c_aligned.crop((sx0, gy0, sx1, gy1))
+                if not _is_mostly_blank(opp, threshold=0.996):
+                    _draw_alignment_spacer(b_aligned, sx0, gy0, sx1, gy1)
+                    spacer_bands.append({"side": "base", "y0": gy0, "y1": gy1})
+        elif dc < sh:
+            gy0, gy1 = oy + dc, oy + sh
+            if gy1 - gy0 >= _MIN_SPACER_PX:
+                opp = b_aligned.crop((sx0, gy0, sx1, gy1))
+                if not _is_mostly_blank(opp, threshold=0.996):
+                    _draw_alignment_spacer(c_aligned, sx0, gy0, sx1, gy1)
+                    spacer_bands.append({"side": "compare", "y0": gy0, "y1": gy1})
+
+    if not spacer_bands:
+        b_aligned.close()
+        c_aligned.close()
+        c_aligned_plain.close()
+        return None
+
+    def _map_y(y: int, is_base: bool, is_end: bool) -> int:
+        k0 = "b0" if is_base else "c0"
+        k1 = "b1" if is_base else "c1"
+        for seg in segments:
+            s0, s1 = seg[k0], seg[k1]
+            if is_end:
+                if s0 < y <= s1:
+                    return max(0, min(out_h - 1, seg["out_y"] + (y - s0)))
+            else:
+                if s0 <= y < s1:
+                    return max(0, min(out_h - 1, seg["out_y"] + (y - s0)))
+        if y <= 0:
+            return 0
+        last = segments[-1]
+        return max(0, min(out_h - 1, last["out_y"] + (last["db"] if is_base else last["dc"])))
+
+    def _remap_box(box: tuple[int, int, int, int] | None, is_base: bool) -> tuple[int, int, int, int] | None:
+        if box is None:
+            return None
+        x0, y0, x1, y1 = box
+        ny0 = _map_y(y0, is_base=is_base, is_end=False)
+        ny1 = _map_y(y1, is_base=is_base, is_end=True)
+        if ny1 <= ny0:
+            ny1 = min(out_h - 1, ny0 + max(1, y1 - y0))
+        return (x0, ny0, x1, ny1)
+
+    remapped_pairs: list[dict[str, Any]] = []
+    base_boxes: list[tuple[int, int, int, int]] = []
+    comp_boxes: list[tuple[int, int, int, int]] = []
+
+    for rp in region_pairs:
+        raw_b = rp["base_box"]
+        raw_c = rp["comp_box"]
+        new_b = _remap_box(raw_b, is_base=True)
+        new_c = _remap_box(raw_c, is_base=False)
+        if new_b is not None:
+            base_boxes.append(new_b)
+        if new_c is not None:
+            comp_boxes.append(new_c)
+        remapped_pairs.append(
+            {
+                **rp,
+                "raw_base_box": raw_b,
+                "raw_comp_box": raw_c,
+                "base_box": new_b,
+                "comp_box": new_c,
+            }
+        )
+
+    return {
+        "b_aligned": b_aligned,
+        "c_aligned": c_aligned,
+        "c_aligned_plain": c_aligned_plain,
+        "width": w,
+        "height": out_h,
+        "region_pairs": remapped_pairs,
+        "base_boxes": base_boxes,
+        "comp_boxes": comp_boxes,
+        "spacer_bands": spacer_bands,
+    }
+
+
 def compute_layout_aware_changes(
     base_layout: dict[str, Any] | None,
     comp_layout: dict[str, Any] | None,
@@ -1123,12 +1637,16 @@ def compute_layout_aware_changes(
     table_pairs, unmatched_b_tbls, unmatched_c_tbls = _match_tables(b_tables, c_tables)
 
     all_changes: list[dict[str, Any]] = []
+    all_anchors: list[dict[str, Any]] = []
     total_shifted_items = 0
     any_table_row_count_changed = False
 
     for bi, ci in table_pairs:
-        t_changes, t_shifted, row_cnt_changed = _diff_table_rows(b_tables[bi], c_tables[ci])
+        t_changes, t_shifted, row_cnt_changed, t_anchors = _diff_table_rows(
+            b_tables[bi], c_tables[ci]
+        )
         all_changes.extend(t_changes)
+        all_anchors.extend(t_anchors)
         total_shifted_items += t_shifted
         if row_cnt_changed:
             any_table_row_count_changed = True
@@ -1158,12 +1676,18 @@ def compute_layout_aware_changes(
             }
         )
 
-    line_changes, shifted_lines = _diff_non_table_lines(base_layout["lines"], comp_layout["lines"])
+    line_changes, shifted_lines, line_anchors = _diff_non_table_lines(
+        base_layout["lines"], comp_layout["lines"]
+    )
     all_changes.extend(line_changes)
+    all_anchors.extend(line_anchors)
     total_shifted_items += shifted_lines
 
-    img_changes, shifted_imgs = _diff_embedded_images(base_layout["images"], comp_layout["images"])
+    img_changes, shifted_imgs, img_anchors = _diff_embedded_images(
+        base_layout["images"], comp_layout["images"]
+    )
     all_changes.extend(img_changes)
+    all_anchors.extend(img_anchors)
     total_shifted_items += shifted_imgs
 
     draw_changes = _diff_residual_drawings(
@@ -1227,6 +1751,8 @@ def compute_layout_aware_changes(
                 "kind": ch["kind"],
                 "base_box": b_box,
                 "comp_box": c_box,
+                "raw_base_box": b_box,
+                "raw_comp_box": c_box,
                 "base_empty": bool(ch.get("base_empty", False)),
                 "comp_empty": bool(ch.get("comp_empty", False)),
                 "is_image": bool(ch.get("is_image", False)),
@@ -1236,21 +1762,17 @@ def compute_layout_aware_changes(
     if not region_pairs:
         return None
 
+    alignment_plan = _build_alignment_plan(
+        all_anchors, base_layout, comp_layout, img_w, img_h, zoom
+    )
     changed_pct = round(min(100.0, (changed_area / max(1, img_w * img_h)) * 100.0), 2)
     return {
         "region_pairs": region_pairs,
         "base_boxes": base_boxes,
         "comp_boxes": comp_boxes,
         "changed_pct": changed_pct,
+        "alignment_plan": alignment_plan,
     }
-
-
-def _is_mostly_blank(img_crop: Image.Image) -> bool:
-    gray = img_crop.convert("L")
-    hist = gray.histogram()
-    total = max(1, img_crop.width * img_crop.height)
-    bright = sum(hist[245:256])
-    return (bright / total) >= 0.975
 
 
 def _tint_deleted_crop(crop: Image.Image) -> Image.Image:

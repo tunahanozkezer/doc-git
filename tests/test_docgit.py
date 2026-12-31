@@ -1174,8 +1174,9 @@ def test_visual_layout_shift_aware_table_diff():
     r_top, r_bot = page["regions"][0], page["regions"][1]
     assert r_top["side"] == "both"
     assert r_bot["side"] == "both"
-    # Row 6 Notes shifted downward by +50pt on Compare relative to Base!
-    assert r_bot["y_pct"] > r_bot["base_y_pct"] + 5.0
+    # Vertical alignment spacer inserted below expanded Row 2 aligns Row 6 horizontally side-by-side!
+    assert page["spacer_count"] >= 1
+    assert abs(r_bot["y_pct"] - r_bot["base_y_pct"]) < 0.5
     # Neither region should span the full table width (only the Notes column!)
     assert r_top["w_pct"] < 40.0
     assert r_bot["w_pct"] < 40.0
@@ -1290,6 +1291,95 @@ def test_visual_diff_ignores_subpixel_kerning_jitter_but_keeps_pastel_fill():
     vis_pastel = compute_visual_diff(p_base, p_pastel, "Agreement.pdf", "v1", "v2", dpi=120)
     assert vis_pastel["pages"][0]["status"] == "modified"
     assert vis_pastel["pages"][0]["region_count"] >= 1
+
+
+def test_visual_diff_vertical_alignment_spacers(tmp_path: Path, monkeypatch):
+    """Extra lines inserted in one document insert a non-white alignment spacer on the shorter side
+    so matching lines below align horizontally side-by-side."""
+    import pymupdf
+    from PIL import Image, ImageChops
+
+    import docgit.visual_renderer as vr
+
+    monkeypatch.setattr(vr, "RENDER_CACHE_ROOT", tmp_path / "spacer-cache")
+
+    def _make_lines_pdf(lines: list[str]) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=400)
+        y = 50.0
+        for line in lines:
+            page.insert_text(pymupdf.Point(60.0, y), line, fontname="helv", fontsize=11)
+            y += 22.0
+        # Add a consistent bottom footer line
+        page.insert_text(pymupdf.Point(60.0, 360.0), "Footer Page 1 of 1", fontname="helv", fontsize=10)
+        out = doc.tobytes()
+        doc.close()
+        return out
+
+    base_lines = [
+        "Clause 1.01 The parties agree to maintain confidentiality.",
+        "Clause 1.02 All deliveries shall follow the agreed schedule.",
+        "Clause 1.03 Payment is due within thirty days of invoice.",
+        "Clause 1.04 Governing law shall be mutually agreed in writing.",
+        "Clause 1.05 Any notices shall be sent to the registered address.",
+    ]
+    comp_lines = [
+        "Clause 1.01 The parties agree to maintain confidentiality.",
+        "Clause 1.01a Additional inserted line one for extended compliance scope.",
+        "Clause 1.01b Additional inserted line two describing audit requirements.",
+        "Clause 1.01c Additional inserted line three covering export regulations.",
+        "Clause 1.02 All deliveries shall follow the agreed schedule.",
+        "Clause 1.03 Payment is due within thirty days of invoice.",
+        "Clause 1.04 Governing law shall be mutually agreed in writing.",
+        "Clause 1.05 Any notices shall be sent to the registered address.",
+    ]
+
+    p_base = _make_lines_pdf(base_lines)
+    p_comp = _make_lines_pdf(comp_lines)
+
+    vis = vr.compute_visual_diff(p_base, p_comp, "Contract.pdf", "v1", "v2", dpi=120)
+    assert vis["available"] is True
+    page = vis["pages"][0]
+    assert page["status"] == "modified"
+    assert page["spacer_count"] >= 1
+
+    # Load aligned clean Base & Compare images
+    b_img = Image.open(vr.get_cached_visual_image(vis["cache_key"], "p1_base.png"))
+    c_img = Image.open(vr.get_cached_visual_image(vis["cache_key"], "p1_compare.png"))
+    assert b_img.size == c_img.size
+
+    # Verify non-white cool-slate spacer pixels exist on Base in the gap region opposite added lines
+    spacer_band = b_img.crop((100, 95, 500, 195))
+    raw_rgb = spacer_band.tobytes()
+    slate_pixels = sum(
+        1 for i in range(0, len(raw_rgb), 3)
+        if raw_rgb[i + 2] > raw_rgb[i] + 5 and raw_rgb[i] < 245 and raw_rgb[i + 1] < 248
+    )
+    assert slate_pixels > 500
+
+    # Verify matching lines below the insertion ("Clause 1.02" .. "Clause 1.05") align horizontally!
+    # At 120 DPI (zoom = 120/72), Clause 1.02..1.05 on Compare sit around y = 215..365px.
+    lower_b = b_img.crop((60, 215, b_img.width - 60, 360))
+    lower_c = c_img.crop((60, 215, c_img.width - 60, 360))
+    diff_lower = ImageChops.difference(lower_b, lower_c).convert("L")
+    changed_px = sum(1 for p in diff_lower.tobytes() if p > 20)
+    assert changed_px == 0
+
+    b_img.close()
+    c_img.close()
+
+    # Reverse direction (deleted lines on Compare -> spacer on Compare)
+    vis_rev = vr.compute_visual_diff(p_comp, p_base, "Contract.pdf", "v2", "v1", dpi=120)
+    assert vis_rev["pages"][0]["spacer_count"] >= 1
+    c_rev = Image.open(vr.get_cached_visual_image(vis_rev["cache_key"], "p1_compare.png"))
+    rev_band = c_rev.crop((100, 95, 500, 195))
+    rev_rgb = rev_band.tobytes()
+    rev_slate = sum(
+        1 for i in range(0, len(rev_rgb), 3)
+        if rev_rgb[i + 2] > rev_rgb[i] + 5 and rev_rgb[i] < 245 and rev_rgb[i + 1] < 248
+    )
+    assert rev_slate > 500
+    c_rev.close()
 
 
 

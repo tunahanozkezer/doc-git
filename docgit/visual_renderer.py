@@ -36,6 +36,7 @@ from typing import Any
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from docgit.visual_layout_diff import (
+    align_page_images_with_spacers,
     build_layout_aware_inline_overlay,
     compute_layout_aware_changes,
     extract_page_layout,
@@ -868,10 +869,13 @@ def _process_and_save_page(
     if c_img is not None and c_img is not c_norm:
         c_img.close()
 
+    c_overlay_src = c_norm
+    extra_to_close: list[Image.Image] = []
     try:
         region_pairs: list[dict[str, Any]] | None = None
         base_boxes: list[tuple[int, int, int, int]]
         comp_boxes: list[tuple[int, int, int, int]]
+        spacer_count = 0
 
         if not base_exists:
             status = "added"
@@ -895,8 +899,26 @@ def _process_and_save_page(
                     region_pairs = layout_diff["region_pairs"]
                     base_boxes = layout_diff["base_boxes"]
                     comp_boxes = layout_diff["comp_boxes"]
-                    boxes = [rp["comp_box"] or rp["base_box"] for rp in region_pairs]
                     changed_pct = layout_diff["changed_pct"]
+
+                    alignment_plan = layout_diff.get("alignment_plan")
+                    if alignment_plan is not None:
+                        aligned = align_page_images_with_spacers(
+                            b_norm, c_norm, alignment_plan, region_pairs
+                        )
+                        if aligned is not None:
+                            extra_to_close.extend([b_norm, c_norm, aligned["c_aligned_plain"]])
+                            b_norm = aligned["b_aligned"]
+                            c_norm = aligned["c_aligned"]
+                            c_overlay_src = aligned["c_aligned_plain"]
+                            w = aligned["width"]
+                            h = aligned["height"]
+                            region_pairs = aligned["region_pairs"]
+                            base_boxes = aligned["base_boxes"]
+                            comp_boxes = aligned["comp_boxes"]
+                            spacer_count = len(aligned["spacer_bands"])
+
+                    boxes = [rp["comp_box"] or rp["base_box"] for rp in region_pairs]
             status = "modified" if boxes else "equal"
 
         b_clean_name = f"p{page_num}_base.png"
@@ -931,7 +953,7 @@ def _process_and_save_page(
             )
             if region_pairs is not None:
                 overlay_img_boxed = build_layout_aware_inline_overlay(
-                    b_norm, c_norm, region_pairs, _build_inline_redline_overlay
+                    b_norm, c_overlay_src, region_pairs, _build_inline_redline_overlay
                 )
             else:
                 overlay_img = _build_inline_redline_overlay(b_norm, c_norm)
@@ -959,6 +981,7 @@ def _process_and_save_page(
             "changed_pct": changed_pct,
             "width": w,
             "height": h,
+            "spacer_count": spacer_count,
             "base_exists": base_exists,
             "compare_exists": compare_exists,
             "urls": urls,
@@ -966,6 +989,11 @@ def _process_and_save_page(
     finally:
         b_norm.close()
         c_norm.close()
+        for img in extra_to_close:
+            try:
+                img.close()
+            except Exception:
+                pass
 
 
 def visual_diff_cache_key(
@@ -980,7 +1008,7 @@ def visual_diff_cache_key(
     ext = Path(filename).suffix.lower()
     base_ext = Path(base_filename).suffix.lower() if base_filename else ext
     ext_key = ext if base_ext == ext else f"{base_ext}>{ext}"
-    return hashlib.sha256(f"{base_sha}:{comp_sha}:{ext_key}:{dpi}:v7".encode()).hexdigest()[:24]
+    return hashlib.sha256(f"{base_sha}:{comp_sha}:{ext_key}:{dpi}:v8".encode()).hexdigest()[:24]
 
 
 def is_visual_diff_cached(
@@ -1205,6 +1233,7 @@ def compute_visual_diff(
                             "region_count": len(page_res["boxes"]),
                             "width": page_res["width"],
                             "height": page_res["height"],
+                            "spacer_count": page_res.get("spacer_count", 0),
                             "base_exists": page_res["base_exists"],
                             "compare_exists": page_res["compare_exists"],
                             "regions": regions_meta,
@@ -1267,6 +1296,7 @@ def compute_visual_diff(
                                     "region_count": len(page_res["boxes"]),
                                     "width": page_res["width"],
                                     "height": page_res["height"],
+                                    "spacer_count": page_res.get("spacer_count", 0),
                                     "base_exists": page_res["base_exists"],
                                     "compare_exists": page_res["compare_exists"],
                                     "regions": regions_meta,

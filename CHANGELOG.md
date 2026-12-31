@@ -4,6 +4,18 @@ All notable changes to **DocGit** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Vertical Alignment Spacers in Visual Page Diffs**: When one document has added/removed lines, paragraphs, or vertically expanded table rows while subsequent content still matches, DocGit automatically inserts styled alignment spacers on the shorter side so matching lines and rows stay aligned horizontally side-by-side.
+  - Spacers are clearly distinguished from white page margins and red/green change boxes with a cool slate-blue tint (`#ebf1f8`), 45° diagonal hatching, dashed top/bottom borders, a left slate accent stripe, and a centered `↕ Aligned gap` indicator pill.
+  - Cuts are computed monotonically from matched text lines, table rows, and embedded images and never slice through glyphs or cell interiors; trailing empty margins are kept clean without false spacers.
+  - Added an `N aligned gap(s)` visual legend badge to page headers in Side-by-Side Visual Page mode whenever alignment spacers are active.
+- **Collision-Free Deleted Blocks in In-Line Redline Overlay**: Because vertical alignment creates a dedicated aligned slot opposite deleted sections, removed clauses and paragraphs now render cleanly in crimson directly in place on the In-Line Redline Overlay without overlapping subsequent text.
+
+### Changed
+- Preserved raw PDF clip coordinates (`raw_base_box` / `raw_comp_box`) in `VisualTargetResolver` while mapping interactive `Stage`/`Discard` region overlays and highlight boxes to aligned canvas coordinates, and bumped the visual render cache key to `:v8`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
